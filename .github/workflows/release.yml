@@ -1,0 +1,686 @@
+name: 构建发布包
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 手动构建范围（单平台只生成测试包）
+        type: choice
+        default: all
+        options: [all, linux, windows, macos]
+  push:
+    branches:
+      - main
+      - codex/nwt-compat-lab
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CI: "true"
+  NWT_PACKAGE_TESTS: "1"
+  NO_UPDATE_NOTIFIER: "1"
+  ELECTRON_MIRROR: "https://github.com/electron/electron/releases/download/"
+  ELECTRON_BUILDER_BINARIES_MIRROR: "https://github.com/electron-userland/electron-builder-binaries/releases/download/"
+
+  NWT_DOWNLOAD_CACHE: ${{ github.workspace }}/.cache/downloads/nwt
+  npm_config_logs_max: "0"
+  npm_config_cache: ${{ github.workspace }}/.cache/downloads/npm
+  ELECTRON_CACHE: ${{ github.workspace }}/.cache/downloads/electron
+  electron_config_cache: ${{ github.workspace }}/.cache/downloads/electron
+  ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/downloads/electron-builder
+
+jobs:
+  linux-debian10-uos20-x64:
+    name: Debian 10 / UOS 20 x64
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-22.04
+    container:
+      image: node:18-buster
+    steps:
+      - name: 修正 Debian 10 archive 源并安装构建依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >/etc/apt/sources.list <<'EOF'
+          deb http://archive.debian.org/debian buster main contrib non-free
+          deb http://archive.debian.org/debian-security buster/updates main contrib non-free
+          deb http://archive.debian.org/debian buster-updates main contrib non-free
+          EOF
+          printf 'Acquire::Check-Valid-Until "false";\n' >/etc/apt/apt.conf.d/99no-check-valid-until
+          apt-get update
+          # rpm 已移除（决议 #206）：dist 只打 deb/AppImage，装 rpm 纯属浪费
+          apt-get install -y --no-install-recommends \
+            git ca-certificates python3 make g++ pkg-config dpkg fakeroot \
+            xvfb xauth dbus-x11 libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
+            xdg-utils libatspi2.0-0 libuuid1 libfuse2 libasound2 libgbm1 \
+            libdrm2 libx11-xcb1
+          rm -rf /var/lib/apt/lists/*
+
+      - name: 拉取源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-cache
+
+      - name: 校验版本与 tag 一致性
+        run: node scripts/check-version-consistency.mjs
+
+      - name: 安装依赖并校验或重建 Debian 10 原生模块
+        run: bash scripts/ci-install-linux.sh
+
+      - name: 五连验证
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/ci-verify.mjs
+          # CI 容器以 root 运行，Electron 启动冒烟需关闭 Chromium sandbox；应用运行时安全配置不变。
+          xvfb-run -a npx --no-install cross-env PANTRY_SMOKE=1 electron . --no-sandbox
+
+      - name: 构建 Debian 10 / UOS 20 x64 产物
+        env:
+          # 决议 #60：禁用打包硬链接优化 —— deb 归档内跨 /usr 与 /opt 的硬链接
+          # 条目会让 UOS 深度安装器解包失败（"断开的管道"）。
+          USE_HARD_LINKS: "false"
+        run: npx --no-install electron-builder --config.electronDist=node_modules/electron/dist --linux deb:x64 AppImage:x64 --publish never
+
+      - name: 校验 Linux 打包 native 模块 glibc 基线
+        run: node scripts/check-native-glibc.cjs
+
+      - name: 校验 deb 归档无硬链接且安装路径无中文（决议 #60）
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(ls release/Teahouse-*-linux-amd64.deb)
+          mkdir -p /tmp/deb-verify
+          data=$(ar t "$deb" | grep '^data\.tar')
+          ar p "$deb" "$data" > "/tmp/deb-verify/$data"
+          listing=$(tar -tvf "/tmp/deb-verify/$data")
+          if grep -P '^h' <<< "$listing"; then
+            echo "deb 内含硬链接条目，UOS 深度安装器会失败" >&2
+            exit 1
+          fi
+          if grep -P '[\x{4e00}-\x{9fff}]' <<< "$listing"; then
+            echo "deb 安装路径含中文" >&2
+            exit 1
+          fi
+          echo "deb 校验通过：无硬链接、无中文路径"
+
+      - name: 生成 SHA-256 清单
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          shopt -s nullglob
+          files=(Teahouse-*-linux-amd64.deb Teahouse-*-linux-x86_64.AppImage)
+          if [ "${#files[@]}" -lt 2 ]; then
+            ls -la
+            echo "Linux 产物数量不足，期望 deb 与 AppImage 各一个。" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS-debian10-uos20-x64.txt
+
+      - name: 上传 Linux 产物
+        id: packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pantry-debian10-uos20-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            release/Teahouse-*-linux-amd64.deb
+            release/Teahouse-*-linux-x86_64.AppImage
+            release/SHA256SUMS-debian10-uos20-x64.txt
+
+      - name: 提供本平台测试包
+        shell: bash
+        env:
+          ZIP_URL: ${{ steps.packages.outputs.artifact-url }}
+        run: echo "[下载 UOS 20 x64 测试包及 SHA-256 清单]($ZIP_URL)" >> "$GITHUB_STEP_SUMMARY"
+
+  linux-debian10-uos20-arm64:
+    name: Debian 10 / UOS 20 arm64
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-22.04-arm
+    container:
+      image: node:18-buster
+    steps:
+      - name: 修正 Debian 10 archive 源并安装 checkout 依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >/etc/apt/sources.list <<'EOF'
+          deb http://archive.debian.org/debian buster main contrib non-free
+          deb http://archive.debian.org/debian-security buster/updates main contrib non-free
+          deb http://archive.debian.org/debian buster-updates main contrib non-free
+          EOF
+          printf 'Acquire::Check-Valid-Until "false";\n' >/etc/apt/apt.conf.d/99no-check-valid-until
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+          rm -rf /var/lib/apt/lists/*
+
+      - name: 拉取源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-cache
+
+      - name: 校验版本与 tag 一致性
+        run: node scripts/check-version-consistency.mjs
+
+      # 决议 #206：ffi 1.15.5 每次都要编译 C 扩展 + fpm 全家约 46s，gem 目录跨 run 缓存
+      - name: 缓存 fpm gem（决议 #206）
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/lib/gems
+            /usr/local/bin/fpm
+          key: gems-buster-arm64-ffi1.15.5-fpm1.9.3
+
+      # 决议 #300：安装钩子拆分由共享 ci-install-linux.sh 执行，native 只源码重建一次。
+      - name: 在 Debian 10 arm64 runner 容器内验证并打包
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci-linux-arm64.sh
+
+          echo "=== release files ==="
+          find release -maxdepth 1 -type f -print | sort
+
+      - name: 上传 Linux arm64 产物
+        id: packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pantry-debian10-uos20-arm64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            release/Teahouse-*-linux-arm64.deb
+            release/Teahouse-*-linux-arm64.AppImage
+            release/SHA256SUMS-debian10-uos20-arm64.txt
+
+      - name: 提供本平台测试包
+        shell: bash
+        env:
+          ZIP_URL: ${{ steps.packages.outputs.artifact-url }}
+        run: echo "[下载 UOS 20 ARM64 测试包及 SHA-256 清单]($ZIP_URL)" >> "$GITHUB_STEP_SUMMARY"
+
+  windows7-x64:
+    name: Windows 7 x64
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-2022
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-cache
+
+      - name: 校验版本与 tag 一致性
+        run: node scripts/check-version-consistency.mjs
+
+      - name: 安装 npm 依赖
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: 五连验证
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/ci-verify.mjs
+          PANTRY_SMOKE=1 node_modules/.bin/electron .
+
+      - name: 打包 Win7 x64 并测试成品剪贴板及数据库架构
+        run: node scripts/ci-package-windows.mjs x64
+
+      - name: 生成 SHA-256 清单
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem release -File | Where-Object {
+            $_.Name -like 'Teahouse-*-win-x64-setup.exe' -or $_.Name -like 'Teahouse-*-win-x64-portable.exe'
+          }
+          if ($files.Count -lt 2) {
+            Get-ChildItem release -File | Format-Table Name, Length
+            throw "Windows 产物数量不足，期望 setup 与 portable 两个 exe。"
+          }
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content release/SHA256SUMS-win7-x64.txt -Encoding ascii
+
+      - name: 上传 Windows 产物
+        id: packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pantry-win7-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            release/Teahouse-*-win-x64-setup.exe
+            release/Teahouse-*-win-x64-portable.exe
+            release/SHA256SUMS-win7-x64.txt
+
+      - name: 提供本平台测试包
+        shell: bash
+        env:
+          ZIP_URL: ${{ steps.packages.outputs.artifact-url }}
+        run: echo "[下载 Windows x64 测试包及 SHA-256 清单]($ZIP_URL)" >> "$GITHUB_STEP_SUMMARY"
+
+  windows7-ia32:
+    name: Windows 7 ia32（32 位）
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-2022
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-cache
+
+      - name: 校验版本与 tag 一致性
+        run: node scripts/check-version-consistency.mjs
+
+      - name: 安装 npm 依赖
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: 五连验证
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/ci-verify.mjs
+          PANTRY_SMOKE=1 node_modules/.bin/electron .
+
+      # npm ci 的 postinstall 先生成 runner 可执行的 x64 native 模块，五连验证完成后
+      # 再明确重建为 ia32；electron-builder 已关闭 npmRebuild，打包时会原样带入该模块。
+      - name: 重建并校验 ia32 native 模块
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm run rebuild:electron -- --arch=ia32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-native-win-arch.cjs node_modules/better-sqlite3/build/Release/better_sqlite3.node ia32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 打包 Win7 ia32 并测试成品剪贴板及数据库架构
+        run: node scripts/ci-package-windows.mjs ia32
+
+      - name: 生成 SHA-256 清单
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem release -File | Where-Object {
+            $_.Name -like 'Teahouse-*-win-ia32-setup.exe' -or $_.Name -like 'Teahouse-*-win-ia32-portable.exe'
+          }
+          if ($files.Count -lt 2) {
+            Get-ChildItem release -File | Format-Table Name, Length
+            throw "Windows ia32 产物数量不足，期望 setup 与 portable 两个 exe。"
+          }
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content release/SHA256SUMS-win7-ia32.txt -Encoding ascii
+
+      - name: 上传 Windows ia32 产物
+        id: packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pantry-win7-ia32
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            release/Teahouse-*-win-ia32-setup.exe
+            release/Teahouse-*-win-ia32-portable.exe
+            release/SHA256SUMS-win7-ia32.txt
+
+      - name: 提供本平台测试包
+        shell: bash
+        env:
+          ZIP_URL: ${{ steps.packages.outputs.artifact-url }}
+        run: echo "[下载 Windows 32 位 测试包及 SHA-256 清单]($ZIP_URL)" >> "$GITHUB_STEP_SUMMARY"
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-cache
+
+      - name: 校验版本与 tag 一致性
+        run: node scripts/check-version-consistency.mjs
+
+      - name: 安装 npm 依赖
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: 为本机协议测试配置三个回环地址
+        run: |
+          sudo ifconfig lo0 alias 127.0.0.2 255.255.255.255
+          sudo ifconfig lo0 alias 127.0.0.3 255.255.255.255
+
+      - name: 五连验证
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/ci-verify.mjs
+          npx --no-install cross-env PANTRY_SMOKE=1 electron .
+
+      - name: 打包 macOS 并测试成品剪贴板及兼容设置
+        env:
+          # 仍使用 Deflate ZIP 和 UDZO 镜像。默认 ZIP 7 级在 Intel 上比 5 级慢很多。
+          ELECTRON_BUILDER_COMPRESSION_LEVEL: "5"
+        run: bash scripts/ci-package-macos.sh ${{ matrix.arch }} --test-ui
+
+      - name: 生成 SHA-256 清单
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          shopt -s nullglob
+          files=(Teahouse-*-mac-${{ matrix.arch }}.dmg Teahouse-*-mac-${{ matrix.arch }}.zip)
+          if [ "${#files[@]}" -lt 2 ]; then
+            ls -la
+            echo "macOS 产物数量不足，期望 dmg 与 zip 各一个。" >&2
+            exit 1
+          fi
+          shasum -a 256 "${files[@]}" > SHA256SUMS-mac-${{ matrix.arch }}.txt
+
+      - name: 上传 macOS 产物
+        id: packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pantry-mac-${{ matrix.arch }}
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            release/Teahouse-*-mac-${{ matrix.arch }}.dmg
+            release/Teahouse-*-mac-${{ matrix.arch }}.zip
+            release/SHA256SUMS-mac-${{ matrix.arch }}.txt
+
+      - name: 提供本平台测试包
+        shell: bash
+        env:
+          ZIP_URL: ${{ steps.packages.outputs.artifact-url }}
+        run: echo "[下载 macOS ${{ matrix.arch }} 测试包及 SHA-256 清单]($ZIP_URL)" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-nwt-test:
+    name: 发布内网通兼容测试包
+    if: >-
+      github.ref == 'refs/heads/codex/nwt-compat-lab' &&
+      (inputs.platform == 'all' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[nwt-release]')))
+    needs: [linux-debian10-uos20-x64, linux-debian10-uos20-arm64, windows7-x64, windows7-ia32, macos]
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: publish-nwt-test
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pantry-*
+          path: artifacts
+          merge-multiple: true
+      - name: 核对六个架构的校验清单并发布独立预发行版
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-nwt-test.sh artifacts
+
+  publish-github-release:
+    name: 发布 GitHub Release
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: publish-github-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    needs:
+      - linux-debian10-uos20-x64
+      - linux-debian10-uos20-arm64
+      - windows7-x64
+      - windows7-ia32
+      - macos
+    if: >-
+      (github.event_name == 'push' || inputs.platform == 'all') &&
+      (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    steps:
+      - name: 拉取源码（获取完整提交历史与 tag）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 确定发布版本与 tag
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v${VERSION}"
+          SKIP=false
+          MODE=main
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$TAG" != "$GITHUB_REF_NAME" ]; then
+              echo "tag ${GITHUB_REF_NAME} 与版本 ${VERSION} 不一致。" >&2
+              exit 1
+            fi
+            MODE=tag
+          elif git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
+            echo "版本 ${TAG} 已发布，跳过发布步骤。"
+            SKIP=true
+          elif [ "$?" -ne 2 ]; then
+            echo "查询远端 tag 失败。" >&2
+            exit 1
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "skip=${SKIP}"
+            echo "mode=${MODE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 下载构建产物
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 校验发布产物版本
+        if: steps.release.outputs.skip != 'true'
+        run: npm run check:version -- --artifacts artifacts
+
+      - name: 创建带注释的版本 tag
+        if: steps.release.outputs.mode == 'main' && steps.release.outputs.skip != 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898283+github-actions[bot]@users.noreply.github.com'
+          MSG="发布 ${TAG}"
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            TITLE=$(sed -nE '/^[[:space:]]*[-*+][[:space:]]+/ { s/^[[:space:]]*[-*+][[:space:]]+\*\*([^*]+)\*\*.*/\1/p; q; }' "$NOTES_FILE" || true)
+            if [ -n "$TITLE" ]; then
+              MSG="发布 ${TAG}：${TITLE}"
+            fi
+          fi
+          # 再次检查远端；若 tag 已出现，拉取后继续创建或更新 Release。
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
+            echo "远端 tag ${TAG} 已存在，继续发布。"
+            git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          elif [ "$?" -eq 2 ]; then
+            git tag -a "$TAG" -m "$MSG" "$GITHUB_SHA"
+            # checkout 保留的 GITHUB_TOKEN 凭据推送 tag 不会触发新的工作流。
+            git push origin "refs/tags/${TAG}"
+          else
+            echo "查询远端 tag 失败。" >&2
+            exit 1
+          fi
+
+      - name: 生成发布说明
+        if: steps.release.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          VERSION="${CURRENT_TAG#v}"
+
+          # 从上一个正式版开始列变更，兼容测试包有独立的预发行标签。
+          PREV_TAG=$(
+            gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName \
+              --jq '.[].tagName' 2>/dev/null \
+              | grep -Fxv "$CURRENT_TAG" \
+              | head -1 \
+              || true
+          )
+          if [ -z "$PREV_TAG" ]; then
+            PREV_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "${CURRENT_TAG}^" 2>/dev/null || true)
+          fi
+
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="${PREV_TAG}..${CURRENT_TAG}"
+          else
+            RANGE="${CURRENT_TAG}"
+          fi
+
+          # 解析 conventional commits，去除 scope 括号
+          extract() {
+            local pat="$1"
+            git log "${RANGE}" --pretty=format:"%s" --no-merges 2>/dev/null \
+              | grep -E "^${pat}(\([^)]*\))?: " \
+              | sed -E "s/^[a-z]+(\([^)]*\))?: /- /" \
+              || true
+          }
+
+          FEATURES=$(extract "feat")
+          FIXES=$(extract "fix")
+          OTHERS=$(extract "docs|chore|refactor|test|perf")
+          COMMITS=$(git log "${RANGE}" --reverse --pretty=format:'- `%h` %s' 2>/dev/null || true)
+
+          {
+            echo "## 更新内容 / What's changed"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "本次发布说明覆盖 \`${PREV_TAG}\` 到 \`${CURRENT_TAG}\` 的所有提交。"
+              echo ""
+              echo "This release covers every commit from \`${PREV_TAG}\` through \`${CURRENT_TAG}\`."
+            else
+              echo "本次发布说明覆盖 \`${CURRENT_TAG}\` 可追溯的所有提交。"
+              echo ""
+              echo "This release covers all commits reachable from \`${CURRENT_TAG}\`."
+            fi
+            echo ""
+            echo "> English documentation: [README](https://github.com/${GITHUB_REPOSITORY}/blob/${CURRENT_TAG}/README.en.md) · [Documentation index](https://github.com/${GITHUB_REPOSITORY}/blob/${CURRENT_TAG}/docs/en/README.md)"
+            echo ""
+            if [ -n "$FEATURES" ]; then
+              echo "### ✨ 新功能 / Features"
+              echo "$FEATURES"
+              echo ""
+            fi
+            if [ -n "$FIXES" ]; then
+              echo "### 🐛 问题修复 / Fixes"
+              echo "$FIXES"
+              echo ""
+            fi
+            if [ -n "$OTHERS" ]; then
+              echo "### 🔧 其他变更 / Other changes"
+              echo "$OTHERS"
+              echo ""
+            fi
+            # 按版本保留修复范围和验收限制，避免提交标题被误读为全平台验收结论。
+            if [ -f ".github/release-notes/${CURRENT_TAG}.md" ]; then
+              cat ".github/release-notes/${CURRENT_TAG}.md"
+              echo ""
+            fi
+            echo "## 提交明细 / Commits"
+            echo ""
+            echo "范围 / Range: \`${RANGE}\`"
+            echo ""
+            if [ -n "$COMMITS" ]; then
+              echo "$COMMITS"
+            else
+              echo "- 无提交记录"
+            fi
+            echo ""
+            echo "---"
+            echo ""
+            echo "## 可用安装包 / Downloads"
+            echo ""
+            echo "| 平台 / Platform | 文件 / File | 说明 / Description |"
+            echo "|---|---|---|"
+            echo "| Windows 7 SP1+ x64 | \`Teahouse-${VERSION}-win-x64-setup.exe\` | NSIS 安装包 / installer |"
+            echo "| Windows 7 SP1+ x64 | \`Teahouse-${VERSION}-win-x64-portable.exe\` | 便携版 / portable |"
+            echo "| Windows 7 SP1+ 32 位 / 32-bit | \`Teahouse-${VERSION}-win-ia32-setup.exe\` | NSIS 安装包 / installer |"
+            echo "| Windows 7 SP1+ 32 位 / 32-bit | \`Teahouse-${VERSION}-win-ia32-portable.exe\` | 便携版 / portable |"
+            echo "| Debian 10 / UOS 20 x64 | \`Teahouse-${VERSION}-linux-amd64.deb\` | dpkg 安装包 / package |"
+            echo "| Debian 10 / UOS 20 x64 | \`Teahouse-${VERSION}-linux-x86_64.AppImage\` | 通用 AppImage / portable AppImage |"
+            echo "| Debian 10 / UOS 20 arm64 | \`Teahouse-${VERSION}-linux-arm64.deb\` | dpkg 安装包 / package |"
+            echo "| Debian 10 / UOS 20 arm64 | \`Teahouse-${VERSION}-linux-arm64.AppImage\` | 通用 AppImage / portable AppImage |"
+            echo "| macOS arm64（M 系列 / Apple Silicon） | \`Teahouse-${VERSION}-mac-arm64.dmg\` | 磁盘映像 / disk image |"
+            echo "| macOS arm64（M 系列 / Apple Silicon） | \`Teahouse-${VERSION}-mac-arm64.zip\` | 压缩包 / archive |"
+            echo "| macOS x64（Intel） | \`Teahouse-${VERSION}-mac-x64.dmg\` | 磁盘映像 / disk image |"
+            echo "| macOS x64（Intel） | \`Teahouse-${VERSION}-mac-x64.zip\` | 压缩包 / archive |"
+            echo ""
+            echo "> 每个平台产物附 SHA-256 校验清单（\`SHA256SUMS-*.txt\`）。"
+            echo "> Each platform includes a SHA-256 checksum manifest."
+            echo ""
+            echo "> macOS 构建未签名；首次打开需在「系统设置 → 隐私与安全性」中允许，或执行 \`xattr -dr com.apple.quarantine /Applications/Teahouse.app\`。"
+            echo "> The macOS build is unsigned; approve it under System Settings → Privacy & Security on first launch, or run the command above."
+          } > release-notes.md
+
+          echo "=== release-notes.md ==="
+          cat release-notes.md
+          echo "=== artifacts ==="
+          find artifacts -type f | sort
+
+      - name: 创建或更新 GitHub Release
+        if: steps.release.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find artifacts -type f | sort)
+          # 预发布标签只供手动下载。重试上传时也要保留预发布标记。
+          release_flags=()
+          if [[ "$CURRENT_TAG" == *-* ]]; then
+            release_flags=(--prerelease --latest=false)
+          fi
+          if gh release view "$CURRENT_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$CURRENT_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$CURRENT_TAG" --repo "$GITHUB_REPOSITORY" \
+              "${release_flags[@]}" \
+              --title "茶话间 · Teahouse ${CURRENT_TAG}" \
+              --notes-file release-notes.md
+          else
+            gh release create "$CURRENT_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              "${release_flags[@]}" \
+              --title "茶话间 · Teahouse ${CURRENT_TAG}" \
+              --notes-file release-notes.md
+          fi

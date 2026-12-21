@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Teahouse menu bar icon">
+  <!-- 16pt 菜单栏中保留 1pt 实线；透明背景交由 macOS template 自动着色。 -->
+  <g fill="none" stroke="#000" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M40 94H181V137C181 178 149 207 109 207H99L58 219L68 191C50 177 40 156 40 133Z"/>
+    <path d="M182 105H195C213 105 225 117 225 134S213 164 195 164H177"/>
+    <path d="M119 70C115 45 133 31 155 32C156 56 143 73 119 70Z"/>
+    <path d="M103 70C86 68 78 57 80 43C96 44 108 54 103 70Z"/>
+  </g>
+  <g fill="#000">
+    <circle cx="79" cy="139" r="8"/>
+    <circle cx="111" cy="139" r="8"/>
+    <circle cx="143" cy="139" r="8"/>
+  </g>
+</svg>
