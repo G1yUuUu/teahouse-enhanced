@@ -169,14 +169,42 @@ def profile(nick, corp, tcp_port=0, reverse_port=0, allow_direct=False):
 def parse_doc(cmd, data):
     if cmd not in TAGS or len(data) > 65528 or b"<!" in data:
         return None
+    # Classic builds differ by locale: 3.4.3055 emits UTF-8, while older builds
+    # (e.g. 3.4.3045 on GBK-based Chinese systems such as Kylin/UOS) encode the
+    # XML in GBK. A strict UTF-8 decode raises UnicodeError and drops the whole
+    # packet — which is why the contact kept showing its IP with no name. Keep
+    # UTF-8 as the fast path and fall back to GB18030 (a superset of GBK/GB2312)
+    # only when UTF-8 decoding fails. Valid UTF-8 is never reinterpreted.
+    if data.startswith(b"\xef\xbb\xbf"):
+        try:
+            text = data.decode("utf-8-sig").rstrip("\0")
+        except UnicodeError:
+            return None
+    elif data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            text = data.decode("utf-16").rstrip("\0")
+        except UnicodeError:
+            return None
+    else:
+        try:
+            text = data.decode("utf-8", "strict").rstrip("\0")
+        except UnicodeError:
+            try:
+                text = data.decode("gb18030").rstrip("\0")
+            except UnicodeError:
+                return None
     try:
-        text = data.decode("utf-8", "strict").rstrip("\0")
         # The official group template closes this field with a different spelling.
         text = text.replace("</GROUP_INFO_VER>", "</QGROUP_INFO_VER>").replace("&nbsp;", " ")
         root = ET.fromstring(text)
-    except (UnicodeError, ET.ParseError, ValueError):
+    except (ET.ParseError, ValueError):
         return None
-    if root.tag != TAGS[cmd] or len(list(root.iter())) > 600:
+    # 3.4.3045 has been observed spelling the handshake root "X_HANDSHAKE".
+    # Accepting it only for command 1000 still keeps every other command strict.
+    aliases = {1000: ("X_HANDSHAKE",)}.get(cmd, ())
+    if root.tag != TAGS[cmd] and root.tag not in aliases:
+        return None
+    if len(list(root.iter())) > 600:
         return None
     return root
 

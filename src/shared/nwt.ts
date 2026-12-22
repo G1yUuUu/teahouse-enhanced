@@ -137,10 +137,12 @@ export interface NwtMessage {
   file?: {
     name: string
     size: number
-    state: 'offered' | 'saving' | 'saved' | 'failed' | 'waiting' | 'served' | 'expired' | 'declining' | 'declined' | 'cancelled'
+    state: 'offered' | 'saving' | 'saved' | 'failed' | 'waiting' | 'served' | 'expired' | 'declining' | 'declined' | 'cancelled' | 'queued'
     /** Live transfer only. A request is not confirmation that the peer saved the file. */
     directRequested?: boolean
     transferred?: number
+    /** Offline queue key (classic-style "send when the peer returns"). */
+    queueKey?: string
   }
   state: 'received' | 'sent' | 'partial' | 'pending' | 'acknowledged' | 'unconfirmed' | 'failed'
 }
@@ -202,7 +204,7 @@ export interface NwtClipboardFile {
   previewBytes?: ArrayBuffer
 }
 
-export type NwtResult = NwtEnableIssue | 'ok' | 'invalid-target' | 'too-many' | 'disabled' | 'native-only' | 'invalid-text' | 'encoding' | 'network' | 'file-port-busy' | 'image-unavailable' | 'file-unavailable' | 'direct-unavailable' | 'directory-unsupported' | 'offer-limit' | 'members-offline' | 'peer-unreachable' | 'partial-group' | 'group-unavailable' | 'group-limit' | 'rate-limited'
+export type NwtResult = NwtEnableIssue | 'ok' | 'invalid-target' | 'too-many' | 'disabled' | 'native-only' | 'invalid-text' | 'encoding' | 'network' | 'file-port-busy' | 'image-unavailable' | 'file-unavailable' | 'direct-unavailable' | 'directory-unsupported' | 'offer-limit' | 'members-offline' | 'peer-unreachable' | 'partial-group' | 'group-unavailable' | 'group-limit' | 'rate-limited' | 'offline-queued'
 
 /** Capabilities of the classic client’s IP Messenger transport, independently of its native protocol. */
 export const nwtCapabilities = {

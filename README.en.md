@@ -1,3 +1,25 @@
+> ## Fork notice · teahouse-enhanced
+>
+> This project is a fork of the original [skyjt/teahouse](https://github.com/skyjt/teahouse), licensed under the original GPL-3.0-only. The current version is **2.0.0**. On top of all upstream features, it fixes compatibility and feature gaps of the **native Neiwangtong (内网通) protocol** on UOS / Kylin V10 (Linux ARM64). Please report issues for this fork in [Issues](https://github.com/G1yUuUu/teahouse-enhanced/issues).
+>
+> ### Fixed
+>
+> - **Contacts show only IP addresses, stay "waiting for profile", and never resolve nicknames**: fixed GB18030/GBK profile decoding and `X_HANDSHARK`/`X_HANDSHAKE` root-tag compatibility; added nickname fallback via Feige/Feiqiu port-2425 `1@shiyeline` packets and re-registration once a name arrives; compatible with Neiwangtong 3.4.3045.
+> - **Empty profile names hiding all feature buttons**: decoupled capability parsing from nickname parsing in the 1000 profile packet; unknown capabilities now default to allowing file transfer, group chat, nudge and active send, fixing false `group-unavailable` / "cannot read or send the selected file" / "peer not responding" errors for Neiwangtong contacts.
+> - **Online file transfers failing**: removed the incorrect check of the receiver's `filePort` (sending uses our own TCP port).
+> - **Active-send (send without acceptance) button missing**: added the `directFile` capability fallback and corrected the permission check so Neiwangtong contacts can use "Send directly".
+>
+> ### Added
+>
+> - **Offline sending to Neiwangtong contacts**: files queue locally when the peer is offline and are replayed when they come back online; replays are upgraded to active send (`1010 OP=2`) so peers with an auto-receive directory save without clicking.
+> - **Version bumped to 2.0.0**.
+>
+> ### Not implemented (protocol limitation)
+>
+> - **Remote control**: the native Neiwangtong protocol has no remote-control packets and the stock client does not support it, so it cannot be implemented from one side. The existing read-only "remote desktop view" between Teahouse contacts remains available.
+>
+> The full change set relative to upstream can be reviewed via `teahouse-nwt-fix.patch` in the repository root.
+
 <div align="center">
 
 <img src="build/icons/pantry-logo-icon.png" width="64" height="64" alt="" />

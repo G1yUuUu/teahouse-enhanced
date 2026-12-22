@@ -4,6 +4,7 @@ import ctypes
 import errno
 import hashlib
 import io
+import json
 import os
 import ntpath
 import queue
@@ -22,6 +23,188 @@ from wire import doc, fields
 READ_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 # Bound unattended transfers separately from files a user explicitly saves.
 MAX_DIRECT_BYTES = 2 * 1024**3
+# The classic 内网通 client queues files locally when the peer is offline and
+# pushes them over the ordinary 1009 offer as soon as that peer is reachable.
+# We mirror that behaviour: a bounded, persistent outbox held by the sender.
+# Files are copied into the outbox so the original may be removed afterwards.
+OFFLINE_MAX_ITEMS = 64
+OFFLINE_MAX_BYTES = 2 * 1024**3  # per item, matching the live transfer ceiling
+OFFLINE_TOTAL_BYTES = 8 * 1024**3  # cap on all queued bytes on disk
+OFFLINE_TTL = 14 * 24 * 3600  # expire undelivered items after two weeks
+
+
+class OfflineOutbox:
+    """Persistent send queue for peers that are not reachable yet.
+
+    Entries live in ``root`` as opaque data files plus a JSON index. Nothing in
+    the wire format changes: when the peer returns we replay the same 1009 offer
+    used for a live send, so an unmodified 内网通 receiver accepts it. Storage
+    and replay policy live here; the actual transfer is delegated to ``replay``
+    so completion/progress events flow through the normal Files code path.
+    """
+
+    def __init__(self, root, emit):
+        self.root = str(root) if root else ""
+        self.emit = emit
+        self.items = {}
+        self.lock = threading.RLock()
+        self.next_try = 0
+        if self.root:
+            try:
+                os.makedirs(self.root, exist_ok=True)
+            except OSError:
+                self.root = ""
+        if self.root:
+            self.restore()
+
+    def _index_path(self):
+        return os.path.join(self.root, "index.json")
+
+    def _data_path(self, key):
+        return os.path.join(self.root, key + ".dat")
+
+    @staticmethod
+    def _valid_key(key):
+        return isinstance(key, str) and len(key) == 32 and all(c in "0123456789abcdef" for c in key)
+
+    def restore(self):
+        """Rebuild the in-memory index from disk and drop stale entries."""
+        try:
+            with open(self._index_path(), "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            return
+        now = time.time()
+        with self.lock:
+            for item in saved if isinstance(saved, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                key, uid, name, size = item.get("key"), item.get("uid"), item.get("name"), item.get("size")
+                path, added = item.get("path"), item.get("at")
+                if not (self._valid_key(key) and isinstance(uid, str) and len(uid) == 32
+                        and isinstance(name, str) and name and isinstance(size, int) and 0 <= size <= OFFLINE_MAX_BYTES
+                        and isinstance(added, (int, float)) and now - added < OFFLINE_TTL
+                        and isinstance(path, str) and os.path.isfile(path)):
+                    continue
+                self.items[key] = dict(key=key, uid=uid, name=name, size=size, path=path, at=added)
+            self._compact()
+
+    def save(self):
+        if not self.root:
+            return
+        try:
+            with open(self._index_path(), "w", encoding="utf-8") as f:
+                json.dump(list(self.items.values()), f, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def _compact(self):
+        """Enforce count and total-bytes caps, oldest first."""
+        removed = []
+        while len(self.items) > OFFLINE_MAX_ITEMS:
+            removed.append(self.items.pop(next(iter(self.items))))
+        total = sum(i["size"] for i in self.items.values())
+        while total > OFFLINE_TOTAL_BYTES and self.items:
+            oldest = min(self.items.values(), key=lambda i: i["at"])
+            self.items.pop(oldest["key"])
+            removed.append(oldest)
+            total -= oldest["size"]
+        for item in removed:
+            try:
+                os.unlink(item["path"])
+            except OSError:
+                pass
+
+    def enqueue(self, uid, name, path):
+        """Copy ``path`` into the outbox. Return the queue key, or an error string."""
+        if not self.root:
+            return "directory-unsupported"
+        try:
+            st = os.stat(path)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > OFFLINE_MAX_BYTES or not filename(name):
+                return "file-unavailable"
+        except OSError:
+            return "file-unavailable"
+        with self.lock:
+            if len(self.items) >= OFFLINE_MAX_ITEMS:
+                return "offer-limit"
+            if sum(i["size"] for i in self.items.values()) + st.st_size > OFFLINE_TOTAL_BYTES:
+                return "offer-limit"
+            key = secrets.token_hex(16)
+            dest = self._data_path(key)
+            temp = dest + ".part"
+            try:
+                with open(path, "rb") as src, open(temp, "wb") as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                os.replace(temp, dest)
+            except OSError:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+                return "file-unavailable"
+            self.items[key] = dict(key=key, uid=uid, name=name, size=st.st_size, path=dest, at=time.time())
+            self.save()
+            self.emit("fileQueued", key=key, uid=uid, name=name, size=st.st_size)
+            return "offline-queued"
+
+    def cancel(self, key):
+        """Drop one queued item from memory and disk."""
+        if not self._valid_key(key):
+            return False
+        with self.lock:
+            item = self.items.pop(key, None)
+            if item is None:
+                return False
+            self.save()
+            try:
+                os.unlink(item["path"])
+            except OSError:
+                pass
+            return True
+
+    def flush(self, uid, ip, now, replay):
+        """Offer queued files for a peer via ``replay(uid, ip, path, name)``.
+
+        A replay returning "ok" is removed from the queue; any other result
+        leaves it for a later tick. Returns the number of items handed off.
+        """
+        if not self.items or now < self.next_try:
+            return 0
+        self.next_try = now + 1
+        sent = 0
+        with self.lock:
+            for item in list(self.items.values()):
+                if item["uid"] != uid:
+                    continue
+                if replay(uid, ip, item["path"], item["name"], item["key"]) == "ok":
+                    self.items.pop(item["key"], None)
+                    sent += 1
+            if sent:
+                self.save()
+        return sent
+
+    def pending_uids(self):
+        with self.lock:
+            return {i["uid"] for i in self.items.values()}
+
+    def expire(self, now):
+        """Remove entries older than the retention window."""
+        with self.lock:
+            stale = [i for i in self.items.values() if now - i["at"] >= OFFLINE_TTL]
+            for item in stale:
+                self.items.pop(item["key"], None)
+                try:
+                    os.unlink(item["path"])
+                except OSError:
+                    pass
+            if stale:
+                self.save()
+
+    def close(self):
+        with self.lock:
+            self.save()
+
 
 
 def packet(kind, length, *values):
@@ -291,11 +474,21 @@ class Files:
             ),
         )
 
-    def offer(self, uid, ip, path):
+    def offer(self, uid, ip, path, name=None, queue_key=None, direct=None):
+        """Offer a file. ``direct`` is an optional ``permitted(uid, ip)`` probe.
+
+        Offline replay passes ``direct=can_request_direct``: once the peer is
+        back online we immediately upgrade the 1009 offer to the classic 内网通
+        "主动发送" (1010 OP=2). A receiver with its auto-receive directory
+        enabled stores the file without clicking; otherwise the ordinary offer
+        stays live for manual acceptance. A failed upgrade never drops the file.
+        """
         with self.lock:
             if len(self.tasks) >= 32:
                 return "offer-limit"
-            name = os.path.basename(path)
+            # A queued replay keeps the original display name even though the
+            # staged copy on disk is named by its queue key.
+            name = os.path.basename(path) if name is None else name
             if not filename(name):
                 return "file-unavailable"
             fd = os.open(path, READ_FLAGS)
@@ -331,6 +524,18 @@ class Files:
                 self.tasks[t["key"]] = t
                 f = None
                 self.initial(t)
+                if queue_key is not None:
+                    # Let the renderer replace the "waiting for peer" card with
+                    # the live transfer card that initial() just announced.
+                    self.emit("fileDequeued", queueKey=queue_key, key=t["key"], uid=uid)
+                if direct is not None:
+                    # Replayed offline file: immediately ask for "主动发送".
+                    # request_direct reuses this very offer (same task/stream),
+                    # emits 1010 OP=2, and marks the task direct. Ignore a
+                    # rejection (size/name/permission) so the normal offer and
+                    # manual "接收" path remain intact.
+                    if self.request_direct(t["key"], direct) == "ok":
+                        self.emit("fileDirect", key=t["key"], uid=uid)
                 return "ok"
             finally:
                 if f is not None:

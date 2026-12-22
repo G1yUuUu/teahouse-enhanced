@@ -26,7 +26,7 @@ export const IpcChannels = {
   nwtHistorySearch: 'nwt:history-search',
   nwtMessageContext: 'nwt:message-context',
   nwtRead: 'nwt:read', nwtImage: 'nwt:image', nwtRetryImage: 'nwt:retry-image', nwtMode: 'nwt:mode', nwtNudge: 'nwt:nudge', nwtGroupAnswer: 'nwt:group-answer', nwtGroupCreate: 'nwt:group-create',
-  nwtHistory: 'nwt:history', nwtOpenChat: 'nwt:open-chat', nwtChatSetting: 'nwt:chat-setting', nwtView: 'nwt:view', nwtControl: 'nwt:control', nwtAvailability: 'nwt:availability', nwtGuideComplete: 'nwt:guide-complete', nwtEnable: 'nwt:enable', nwtTarget: 'nwt:target', nwtRefresh: 'nwt:refresh', nwtSend: 'nwt:send', nwtSaveFile: 'nwt:save-file', nwtDeclineFile: 'nwt:decline-file', nwtCancelFile: 'nwt:cancel-file', nwtOfferFile: 'nwt:offer-file', nwtClipboardFiles: 'nwt:clipboard-files', nwtHasClipboardFiles: 'nwt:has-clipboard-files', nwtSendImageBytes: 'nwt:send-image-bytes', nwtStickerSource: 'nwt:sticker-source',
+  nwtHistory: 'nwt:history', nwtOpenChat: 'nwt:open-chat', nwtChatSetting: 'nwt:chat-setting', nwtView: 'nwt:view', nwtControl: 'nwt:control', nwtAvailability: 'nwt:availability', nwtGuideComplete: 'nwt:guide-complete', nwtEnable: 'nwt:enable', nwtTarget: 'nwt:target', nwtRefresh: 'nwt:refresh', nwtSend: 'nwt:send', nwtSaveFile: 'nwt:save-file', nwtDeclineFile: 'nwt:decline-file', nwtCancelFile: 'nwt:cancel-file', nwtCancelOfflineFile: 'nwt:cancel-offline-file', nwtOfferFile: 'nwt:offer-file', nwtClipboardFiles: 'nwt:clipboard-files', nwtHasClipboardFiles: 'nwt:has-clipboard-files', nwtSendImageBytes: 'nwt:send-image-bytes', nwtStickerSource: 'nwt:sticker-source',
   nwtDirectFile: 'nwt:direct-file',
   diagnosticsExport: 'diagnostics:export',
   diagnosticsCopy: 'diagnostics:copy',
@@ -908,6 +908,7 @@ export interface PantryApi extends AssistantApi {
   saveNwtFile(id: string, useDefaultLocation?: boolean): Promise<NwtResult>
   declineNwtFile(id: string): Promise<NwtResult>
   cancelNwtFile(id: string): Promise<NwtResult>
+  cancelOfflineNwtFile(key: string): Promise<NwtResult>
   directNwtFile(id: string): Promise<NwtResult>
   setNwtMode(mode: NwtMode): Promise<NwtResult>
   readNwt(target: string, lastId: string): Promise<boolean>

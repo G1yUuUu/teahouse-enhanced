@@ -34,6 +34,11 @@ const VALUES = new Set([
   'socket-error', 'closed', 'write-error', 'part-read-error', 'hash-mismatch', 'size-mismatch',
   'path-escape', 'bad-frame', 'bad-json', 'frame-too-large', 'not-found', 'forbidden',
   'screen-unavailable', 'arm64-wayland', 'window-hide-failed', 'capture-failed', 'capture-window-failed',
+  // Native (Neiwangtong ENet) handshake stages reported by the helper.
+  'no-ready', 'card-mismatch', 'no-name', 'ready', 'complete', 'compat', 'name-2425',
+  'ipmsg-probe', 'ipmsg-reply', 'ipmsg-decode', 'profile-miss', 'peer-2425',
+  'helper:ImportError', 'helper:OSError', 'helper:Traceback', 'helper:enet-bind', 'helper:enet',
+  'helper:permission denied', 'helper:not found', 'helper:cannot open',
   ...SCREEN_END_REASONS, ...SCREEN_REJECT_REASONS
 ])
 const ERROR_NAMES = new Set(['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'URIError', 'EvalError', 'AggregateError'])

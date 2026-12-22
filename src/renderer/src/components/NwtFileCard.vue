@@ -34,7 +34,8 @@ function perform(run: () => Promise<NwtResult>): void {
 }
 
 const states = { offered: '等待接收', saving: '正在接收', saved: '文件已保存', failed: '文件传输失败',
-  waiting: '等待对端领取', served: '文件数据已发出', expired: '文件已过期', declining: '正在拒收', declined: '已拒收', cancelled: '已取消' } as const
+  waiting: '等待对端领取', served: '文件数据已发出', expired: '文件已过期', declining: '正在拒收', declined: '已拒收',
+  cancelled: '已取消', queued: '对方上线后自动发送' } as const
 
 const progress = computed(() => {
   const { state, size, transferred } = props.file
@@ -80,6 +81,11 @@ function requestDirect(): void {
         @click="perform(() => api.saveNwtFile(id))"><PantryIcon name="folder" :size="14" /></button>
       <button type="button" class="icon-act danger" :disabled="!available || pending" :aria-label="tr('拒绝接收')" :title="tr('拒绝接收')"
         @click="perform(() => api.declineNwtFile(id))"><PantryIcon name="x" :size="14" /></button>
+    </div>
+    <div v-else-if="file.state === 'queued'" class="action-row">
+      <span class="badge">{{ tr(states.queued) }}</span>
+      <button type="button" class="icon-act danger" :disabled="!running || pending" :aria-label="tr('取消排队')" :title="tr('取消排队')"
+        @click="perform(() => api.cancelOfflineNwtFile(file.queueKey ?? id))"><PantryIcon name="x" :size="14" /></button>
     </div>
     <div v-else-if="file.state === 'waiting' && canCancel" class="action-row">
       <button v-if="showDirect" type="button" class="act primary direct-act" :disabled="pending"

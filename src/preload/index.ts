@@ -94,6 +94,7 @@ const api: PantryApi = {
   getNwtStickerSource: (target, id) => ipcRenderer.invoke(IpcChannels.nwtStickerSource, target, id),
   sendNwtImageBytes: (target, bytes) => ipcRenderer.invoke(IpcChannels.nwtSendImageBytes, target, bytes),
   cancelNwtFile: id => ipcRenderer.invoke(IpcChannels.nwtCancelFile, id),
+  cancelOfflineNwtFile: key => ipcRenderer.invoke(IpcChannels.nwtCancelOfflineFile, key),
   directNwtFile: id => ipcRenderer.invoke(IpcChannels.nwtDirectFile, id),
   declineNwtFile: id => ipcRenderer.invoke(IpcChannels.nwtDeclineFile, id),
   saveNwtFile: (id, useDefaultLocation) => ipcRenderer.invoke(IpcChannels.nwtSaveFile, id, useDefaultLocation),

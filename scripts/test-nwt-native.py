@@ -9,6 +9,10 @@ import json
 import os
 import queue
 import runpy
+
+# Parallel helper processes in this suite must not contend for the wildcard
+# UDP 2425 presence fallback; the fallback itself is covered with a fake socket.
+os.environ["NWT_NO_IPMSG"] = "1"
 import select
 import socket
 import struct
@@ -34,9 +38,10 @@ from presence import PresenceChecks
 from native_transport import Transport
 from groups import Groups
 from images import MAX_IMAGE, ConnectFailure, ImageFailure, Images, download
-from files import Files, MAX_DIRECT_BYTES, direct_directory, publish_direct, packet, frame, receive_chunks, serve_stream
+from files import Files, OfflineOutbox, MAX_DIRECT_BYTES, direct_directory, publish_direct, packet, frame, receive_chunks, serve_stream
 from wire import FACE_IDS, STOCK_FACES, doc, fields, parse_doc, probe, profile, read_content, text_doc
 from wire_codec import decode_payload, encode_payload
+from ipmsg import ENTRY, ANSWER, UTF8, decode_presence, encode_entry
 
 # PNG exported by classic 3.4.3055 after pasting a 7x5 Windows CF_DIB/CF_DIBV5 test pattern.
 CLIPBOARD_PNG = base64.b64decode(
@@ -236,6 +241,507 @@ class NativeTest(unittest.TestCase):
                     ep.discover()
                     self.assertEqual([c.kwargs["name"] for c in event.call_args_list if c.args == ("peer",)],
                                      ["联系人"])
+
+    def test_legacy_3045_without_ready_registers_on_discovery_anchor(self):
+        """A 3.4.3045-style peer opens ENet and sends the 1000 profile but never
+        sends 1018 READY. With compatLegacy on, discovery's uid anchors the
+        registration so the contact becomes fully usable instead of stuck at
+        'waiting for profile'."""
+        uid, ip = "b" * 32, "127.0.0.2"
+        beacon = probe(1, uid, "0123456789abcdef", "127.255.255.255")
+        hello = encode_payload(1000, profile("张三", "c" * 32))
+        ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                           discoveryPort=0, enetPort=0, targets=[ip],
+                           diagnostics=True, compatLegacy=True))
+        self.addCleanup(ep.close)
+        peer = ep.slots[0] = dict(ip=ip, port=9012)
+        with patch.object(ep, "discovery") as sock, patch("endpoint.emit") as event:
+            sock.recvfrom.side_effect = [(beacon, (ip, 9011)), BlockingIOError()]
+            ep.discover()
+            ep.on_data(0, peer, hello)
+            peers = [c.kwargs for c in event.call_args_list if c.args == ("peer",)]
+            self.assertEqual(len(peers), 1)
+            self.assertEqual(peers[0]["uid"], uid)
+            self.assertEqual(peers[0]["name"], "张三")
+            self.assertEqual(ep.slot_for(uid), 0)
+            stages = [c.kwargs["stage"] for c in event.call_args_list if c.args == ("handshake",)]
+            self.assertIn("compat", stages)
+            # A late READY from the same peer must not duplicate the peer event.
+            ep.on_data(0, peer, encode_payload(1018, doc("X_READY", fields(USER_ID=uid, PARAM=0))))
+            peers = [c for c in event.call_args_list if c.args == ("peer",)]
+            self.assertEqual(len(peers), 1)
+
+    def test_profile_capabilities_survive_empty_name_until_2425_registers(self):
+        """A 3045-style 1000 packet can advertise a full feature set while the
+        display name resolves empty (encoded in a path we do not recognise). The
+        capability bits must still be decoded into the slot. Otherwise, when 2425
+        later supplies the nickname and register() succeeds, the contact would be
+        chat-connected but with file/nudge/group/direct-file disabled — leaving
+        the user with chat and screenshots only."""
+        uid, ip = "b" * 32, "127.0.0.2"
+        ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                           discoveryPort=0, enetPort=0, targets=[ip],
+                           diagnostics=True, compatLegacy=True))
+        self.addCleanup(ep.close)
+        peer = ep.slots[0] = dict(ip=ip, port=9012)
+        ep.announced[ip] = (uid, 0, 9012)
+        # Name is empty; every capability bit is present.
+        hello = encode_payload(1000, profile("", "c" * 32, tcp_port=5000, allow_direct=True))
+        with patch("endpoint.emit") as event:
+            ep.on_data(0, peer, hello)
+            # Capabilities land in the slot even though the name is empty.
+            self.assertEqual(peer["filePort"], 5000)
+            self.assertTrue(peer["nudge"])
+            self.assertTrue(peer["groupChat"])
+            self.assertTrue(peer["directFile"])
+            # No peer event yet: register() still needs a name.
+            self.assertEqual([c for c in event.call_args_list if c.args == ("peer",)], [])
+
+        # 2425 supplies the nickname; register() must now publish the capabilities.
+        answer = ("1:5:teahouse:pc:%d:张三\0g\0" % ANSWER).encode("gbk")
+
+        class FakeSock:
+            def __init__(self):
+                self.packets = [answer]
+
+            def recvfrom(self, _n):
+                if self.packets:
+                    return self.packets.pop(0), (ip, 2425)
+                raise BlockingIOError()
+
+            def sendto(self, _data, _target):
+                pass
+
+            def close(self):
+                pass
+
+        ep.ipmsg = FakeSock()
+        with patch("endpoint.emit") as event:
+            ep.ipmsg_tick(0)
+            peers = [c.kwargs for c in event.call_args_list if c.args == ("peer",)]
+            self.assertEqual(len(peers), 1)
+            self.assertEqual(peers[0]["name"], "张三")
+            self.assertTrue(peers[0]["file"])
+            self.assertTrue(peers[0]["directFile"])
+            self.assertTrue(peers[0]["groupChat"])
+            self.assertTrue(peers[0]["nudge"])
+
+    def test_legacy_fallback_rejects_conflicting_ready(self):
+        """Compat must paper over a *missing* READY, never a conflicting one:
+        a READY whose uid disagrees with the discovery anchor is a real identity
+        conflict and must keep the contact unregistered."""
+        uid, ip = "b" * 32, "127.0.0.2"
+        beacon = probe(1, uid, "0123456789abcdef", "127.255.255.255")
+        hello = encode_payload(1000, profile("张三", "c" * 32))
+        conflict = encode_payload(1018, doc("X_READY", fields(USER_ID="c" * 32, PARAM=0)))
+        ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                           discoveryPort=0, enetPort=0, targets=[ip], compatLegacy=True))
+        self.addCleanup(ep.close)
+        peer = ep.slots[0] = dict(ip=ip, port=9012)
+        with patch.object(ep, "discovery") as sock, patch("endpoint.emit") as event:
+            sock.recvfrom.side_effect = [(beacon, (ip, 9011)), BlockingIOError()]
+            ep.discover()
+            # A conflicting READY arrives first: it must never be papered over.
+            ep.on_data(0, peer, conflict)
+            ep.on_data(0, peer, hello)
+            self.assertIsNone(ep.slot_for("c" * 32))
+            self.assertEqual([c for c in event.call_args_list if c.args == ("peer",)], [])
+
+    def test_legacy_fallback_requires_discovery_anchor(self):
+        """Without a 9011 discovery anchor there is no trusted uid to register
+        on, so compat must leave the contact unregistered even with a name."""
+        ip = "127.0.0.2"
+        hello = encode_payload(1000, profile("张三", "c" * 32))
+        ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                           discoveryPort=0, enetPort=0, targets=[ip], compatLegacy=True))
+        self.addCleanup(ep.close)
+        peer = ep.slots[0] = dict(ip=ip, port=9012)
+        with patch.object(ep, "discovery") as sock, patch("endpoint.emit") as event:
+            sock.recvfrom.side_effect = [BlockingIOError()]
+            ep.discover()
+            ep.on_data(0, peer, hello)
+            # No trusted uid anywhere: neither registration nor a name event.
+            self.assertEqual([c for c in event.call_args_list if c.args == ("peer",)], [])
+            self.assertEqual([c for c in event.call_args_list if c.args == ("profileName",)], [])
+
+    def test_ipmsg_presence_codec(self):
+        """IPMSG ENTRY/ANSWER text is GBK by default; UTF-8 is opt-in via flag."""
+        packet = encode_entry(7, "teahouse", "pc", "张三")
+        self.assertEqual(decode_presence(packet), (ENTRY, "张三"))
+        # Colons in the body are not structural.
+        self.assertEqual(decode_presence(encode_entry(8, "teahouse", "pc", "李四：你好")),
+                         (ENTRY, "李四：你好"))
+        # UTF-8 flag decodes UTF-8 bodies and emoji.
+        utf = ("1:9:teahouse:pc:%d:王五😀\0g\0" % (ANSWER | UTF8)).encode("utf-8")
+        self.assertEqual(decode_presence(utf), (ANSWER, "王五😀"))
+        # Official 内网通 keeps the IPMSG layout but identifies itself as
+        # "1@shiyeline"; 3.4.3045 answers ENTRY with this exact shape.
+        vendor = ("1@shiyeline:19538:SYSTEM:PC:%d:张三\0内网通联系人\0org\0" % ANSWER).encode("gbk")
+        self.assertEqual(decode_presence(vendor), (ANSWER, "张三"))
+        self.assertTrue(encode_entry(1, "teahouse", "pc", "本机", vendor=True).startswith(b"1@shiyeline:"))
+        # Non-presence commands and malformed packets are ignored.
+        self.assertIsNone(decode_presence(("1:10:u:h:32:hi\0\0").encode("gbk")))
+        self.assertIsNone(decode_presence(b"garbage"))
+
+    def test_ipmsg_answer_supplies_name_when_enet_handshake_stalls(self):
+        """A 3.4.3045 peer that never completes the ENet handshake still answers
+        a UDP 2425 ENTRY with its name. ipmsg_tick must emit profileName for the
+        discovered uid so the contact list shows a real name, not an IP."""
+        ip, uid = "127.0.0.2", "b" * 32
+        ep = Endpoint.__new__(Endpoint)
+        ep.uid, ep.nick = "a" * 32, "local"
+        ep.diagnostics = True
+        ep.ipmsg_names = {}
+        ep.next_ipmsg_probe = 0
+        ep.ipmsg_seq = 0
+        ep.slots = {}
+        ep.announced = {ip: (uid, 0, 9012)}
+        answer = ("1:5:teahouse:pc:%d:重要联系人\0g\0" % ANSWER).encode("gbk")
+
+        class FakeSock:
+            def __init__(self):
+                self.packets = [answer]
+                self.sent = []
+            def recvfrom(self, _n):
+                if self.packets:
+                    return self.packets.pop(0), (ip, 2425)
+                raise BlockingIOError()
+            def sendto(self, data, target):
+                self.sent.append((data, target))
+
+        ep.ipmsg = FakeSock()
+        with patch("endpoint.emit") as event:
+            ep.ipmsg_tick(0)
+            names = [c.kwargs for c in event.call_args_list if c.args == ("profileName",)]
+            self.assertEqual(names, [dict(uid=uid, ip=ip, name="重要联系人")])
+            stages = [c.kwargs["stage"] for c in event.call_args_list if c.args == ("handshake",)]
+            self.assertIn("name-2425", stages)
+            # A repeat must not re-emit, and a named peer is not probed again.
+            event.reset_mock()
+            ep.ipmsg_tick(10)
+            self.assertEqual([c for c in event.call_args_list if c.args == ("profileName",)], [])
+            self.assertEqual(ep.ipmsg.sent, [])
+
+    def test_ipmsg_vendor_answer_supplies_name(self):
+        """A real 内网通 3.4.3045 ANSWER uses version 1@shiyeline, not plain 1."""
+        ip, uid = "127.0.0.2", "b" * 32
+        ep = Endpoint.__new__(Endpoint)
+        ep.uid, ep.nick = "a" * 32, "local"
+        ep.diagnostics = True
+        ep.ipmsg_names = {}
+        ep.next_ipmsg_probe = 0
+        ep.ipmsg_seq = 0
+        ep.slots = {}
+        ep.announced = {ip: (uid, 0, 9012)}
+        answer = ("1@shiyeline:19538:SYSTEM:PC:%d:同事甲\0内网通联系人\0org\0" % ANSWER).encode("gbk")
+
+        class FakeSock:
+            def __init__(self):
+                self.packets = [answer]
+                self.sent = []
+            def recvfrom(self, _n):
+                if self.packets:
+                    return self.packets.pop(0), (ip, 2425)
+                raise BlockingIOError()
+            def sendto(self, data, target):
+                self.sent.append((data, target))
+
+        ep.ipmsg = FakeSock()
+        with patch("endpoint.emit") as event:
+            ep.ipmsg_tick(0)
+            names = [c.kwargs for c in event.call_args_list if c.args == ("profileName",)]
+            self.assertEqual(names, [dict(uid=uid, ip=ip, name="同事甲")])
+            stages = [c.kwargs["stage"] for c in event.call_args_list if c.args == ("handshake",)]
+            for stage in ("ipmsg-reply", "ipmsg-decode", "name-2425"):
+                self.assertIn(stage, stages)
+            # The name arrived, so no probe was needed on that tick. On the next
+            # cycle both plain and vendor ENTRY dialects are sent for unnamed peers.
+            self.assertEqual(ep.ipmsg.sent, [])
+            ep.ipmsg_names.clear()
+            ep.next_ipmsg_probe = 0
+            event.reset_mock()
+            ep.ipmsg_tick(10)
+            self.assertEqual(len(ep.ipmsg.sent), 2)
+            self.assertTrue(ep.ipmsg.sent[0][0].startswith(b"1:"))
+            self.assertTrue(ep.ipmsg.sent[1][0].startswith(b"1@shiyeline:"))
+
+    def test_ipmsg_name_completes_stalled_register_and_publishes_peer(self):
+        """A slot with matched card+READY but no decoded 1000 profile (profile-miss)
+        has only its name missing. The 2425 name must re-enter register() so the
+        contact becomes chat-connected and sendable, not just a named placeholder."""
+        ip, uid = "127.0.0.2", "b" * 32
+        ep = Endpoint.__new__(Endpoint)
+        ep.uid = "a" * 32
+        ep.nick = "local"
+        ep.diagnostics = True
+        ep.compat_legacy = True
+        ep.ipmsg_names = {}
+        ep.next_ipmsg_probe = 0
+        ep.ipmsg_seq = 0
+        ep.announced = {ip: (uid, 0, 9012)}
+        ep.by_uid = {}
+        ep.present = {}
+        ep.unchecked = set()
+        ep.wanted = {}
+        ep.awaiting_profiles = set()
+        ep.retry_at = {}
+        ep.checks = PresenceChecks()
+        ep.checks.addresses[uid] = ip
+        # card+READY are paired; only the name is missing (1000 never decoded).
+        slot = dict(ip=ip, port=9012, card=uid, ready=uid, at=0)
+        ep.slots = {7: slot}
+        ep.groups = Mock()
+        answer = ("1:5:teahouse:pc:%d:张三\0g\0" % ANSWER).encode("gbk")
+
+        class FakeSock:
+            def __init__(self):
+                self.packets = [answer]
+                self.sent = []
+            def recvfrom(self, _n):
+                if self.packets:
+                    return self.packets.pop(0), (ip, 2425)
+                raise BlockingIOError()
+            def sendto(self, data, target):
+                self.sent.append((data, target))
+
+        ep.ipmsg = FakeSock()
+        with patch("endpoint.emit") as event:
+            ep.ipmsg_tick(0)
+            peers = [c.kwargs for c in event.call_args_list if c.args == ("peer",)]
+            # No decodable 1000 profile was ever seen, so capabilities are
+            # unknown. publish_peer() defaults every capability on, including
+            # directFile (主动发送): only an explicit ACTIVE_SEND=0 from a
+            # decodable profile is authoritative. This also drives offline
+            # replay's OP=2 upgrade for 3045 contacts.
+            self.assertEqual(peers, [dict(ip=ip, uid=uid, name="张三", file=True,
+                directFile=True, groupChat=True, nudge=True, avatar=None)])
+            self.assertIn(uid, ep.by_uid)
+            self.assertEqual(slot["uid"], uid)
+            stages = [c.kwargs["stage"] for c in event.call_args_list if c.args == ("handshake",)]
+            self.assertIn("peer-2425", stages)
+            ep.groups.connected.assert_called_once_with(uid)
+
+    def test_ipmsg_entry_probe_sent_to_unnamed_peers(self):
+        ep = Endpoint.__new__(Endpoint)
+        ep.uid, ep.nick = "a" * 32, "local"
+        ep.diagnostics = False
+        ep.ipmsg_names = {}
+        ep.next_ipmsg_probe = 0
+        ep.ipmsg_seq = 0
+        ep.slots = {}
+        ep.announced = {"127.0.0.2": ("b" * 32, 0, 9012)}
+
+        class FakeSock:
+            def __init__(self):
+                self.sent = []
+            def recvfrom(self, _n):
+                raise BlockingIOError()
+            def sendto(self, data, target):
+                self.sent.append((data, target))
+
+        ep.ipmsg = FakeSock()
+        with patch("endpoint.socket.gethostname", return_value="pc"):
+            ep.ipmsg_tick(0)
+        self.assertEqual(len(ep.ipmsg.sent), 2)
+        for data, target in ep.ipmsg.sent:
+            self.assertEqual(target, ("127.0.0.2", 2425))
+            self.assertEqual(decode_presence(data), (ENTRY, "local"))
+
+    def test_group_create_allows_peer_with_unknown_profile_capabilities(self):
+        # A 3045 peer can register (card+READY+name via 2425) while its 1000
+        # profile never decodes — no explicit groupChat bit. The UI offers it
+        # as a group candidate (publish_peer defaults groupChat on), so the
+        # helper must not reject group creation for the very same peer.
+        ep = Endpoint.__new__(Endpoint)
+        ep.uid, ep.nick = "a" * 32, "群主"
+        ep.groups = Mock()
+        ep.groups.create.return_value = "ok"
+        invitee = "b" * 32
+        # profile-miss slot: no profile_caps_seen, no groupChat key at all.
+        ep.slots = {7: dict(ip="127.0.0.2", uid=invitee)}
+        ep.slot_for = lambda uid: 7 if uid == invitee else None
+        self.assertEqual(
+            ep.command(dict(op="groupCreate", name="项目群", invitees=[invitee], gid="c" * 32)),
+            "ok",
+        )
+        ep.groups.create.assert_called_once()
+        # But an explicit groupChat=False from a real, decoded 1000 profile is
+        # authoritative and must still be respected.
+        ep.groups.create.reset_mock()
+        ep.slots = {7: dict(ip="127.0.0.2", uid=invitee, profile_caps_seen=True, groupChat=False)}
+        self.assertEqual(
+            ep.command(dict(op="groupCreate", name="项目群", invitees=[invitee], gid="d" * 32)),
+            "group-unavailable",
+        )
+        ep.groups.create.assert_not_called()
+
+    def test_offer_and_nudge_use_capability_defaults_for_profile_miss_peers(self):
+        # A profile-miss 3045 peer has no filePort/nudge bits in its slot, but
+        # publish_peer() advertises both as enabled. Sending files uses OUR own
+        # TCP port (ENet 1009 offer, receiver connects back), so the peer's
+        # filePort must not gate the offer; nudge is a pure 1007 ENet message.
+        ep = Endpoint.__new__(Endpoint)
+        ep.uid, ep.nick = "a" * 32, "local"
+        ep.files = Mock()
+        ep.files.offer.return_value = "ok"
+        peer_uid = "b" * 32
+        ep.slots = {7: dict(ip="127.0.0.2", uid=peer_uid)}  # profile-miss: no caps at all
+        ep.slot_for = lambda uid: 7 if uid == peer_uid else None
+        ep.send_to = Mock(return_value=True)
+        target = "nwt:" + peer_uid
+
+        # File offer succeeds even without the peer's filePort.
+        self.assertEqual(ep.command(dict(op="offer", target=target, path="/tmp/a.bin")), "ok")
+        ep.files.offer.assert_called_once_with(peer_uid, "127.0.0.2", "/tmp/a.bin")
+        # Nudge succeeds on unknown capabilities.
+        self.assertEqual(ep.command(dict(op="nudge", target=target)), "ok")
+        self.assertTrue(ep.send_to.called)
+
+        # An explicit nudge=False from a decoded 1000 profile is authoritative.
+        ep.send_to.reset_mock()
+        ep.slots = {7: dict(ip="127.0.0.2", uid=peer_uid, profile_caps_seen=True, nudge=False)}
+        self.assertEqual(ep.command(dict(op="nudge", target=target)), "disabled")
+        ep.send_to.assert_not_called()
+
+    def test_offline_outbox_enqueue_replay_cancel_and_restore(self):
+        """Classic-style offline files: queue locally, replay on presence, cancel, survive restart."""
+        uid = "b" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            emitted = Mock()
+            src = Path(tmp) / "report.txt"
+            src.write_bytes(b"offline payload")
+            outbox = OfflineOutbox(str(Path(tmp) / "outbox"), emitted)
+            # Running with a real root restores an empty index cleanly.
+            result = outbox.enqueue(uid, "report.txt", str(src))
+            self.assertEqual(result, "offline-queued")
+            self.assertEqual(outbox.pending_uids(), {uid})
+            queued = [c.kwargs for c in emitted.call_args_list if c.args == ("fileQueued",)]
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["name"], "report.txt")
+            self.assertEqual(queued[0]["size"], 15)
+            key = queued[0]["key"]
+
+            # Bytes are copied, not referenced: the source may be removed.
+            src.unlink()
+            item = outbox.items[key]
+            self.assertEqual(Path(item["path"]).read_bytes(), b"offline payload")
+
+            # A peer that is not the target must not be flushed.
+            replay = Mock(return_value="ok")
+            self.assertEqual(outbox.flush("c" * 32, "127.0.0.2", 1000, replay), 0)
+            replay.assert_not_called()
+            # The target is replayed with the staged path and original name.
+            self.assertEqual(outbox.flush(uid, "127.0.0.2", outbox.next_try + 1, replay), 1)
+            replay.assert_called_once_with(uid, "127.0.0.2", item["path"], "report.txt", key)
+            self.assertEqual(outbox.items, {})
+
+            # A failed replay keeps the item queued for a later attempt.
+            notes = Path(tmp) / "notes.txt"
+            notes.write_bytes(b"notes")
+            self.assertEqual(outbox.enqueue(uid, "notes.txt", str(notes)), "offline-queued")
+            queued2 = [c.kwargs["key"] for c in emitted.call_args_list if c.args == ("fileQueued",)]
+            key2 = queued2[-1]
+            replay2 = Mock(return_value="network")
+            self.assertEqual(outbox.flush(uid, "127.0.0.2", outbox.next_try + 1, replay2), 0)
+            self.assertIn(key2, outbox.items)
+            # cancel drops an item from memory and disk.
+            self.assertTrue(outbox.cancel(key2))
+            self.assertFalse(outbox.cancel(key2))
+            self.assertEqual(outbox.items, {})
+            outbox.close()
+
+    def test_offline_outbox_restores_index_after_restart(self):
+        uid = "b" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            emitted = Mock()
+            root = str(Path(tmp) / "outbox")
+            src = Path(tmp) / "doc.bin"
+            src.write_bytes(b"persisted" * 10)
+            first = OfflineOutbox(root, emitted)
+            self.assertEqual(first.enqueue(uid, "doc.bin", str(src)), "offline-queued")
+            first.close()
+            # Fresh instance reads the on-disk index.
+            second = OfflineOutbox(root, emitted)
+            self.assertEqual(second.pending_uids(), {uid})
+            self.assertEqual(len(second.items), 1)
+            item = next(iter(second.items.values()))
+            self.assertEqual(item["name"], "doc.bin")
+            self.assertEqual(Path(item["path"]).read_bytes(), b"persisted" * 10)
+
+    def test_offline_offer_enqueues_when_peer_has_no_live_slot(self):
+        # An offline peer has no slot; offer must stage the file, not reject it.
+        with tempfile.TemporaryDirectory() as tmp, patch("endpoint.emit") as emitted:
+            src = Path(tmp) / "file.bin"
+            src.write_bytes(b"x" * 100)
+            ep = Endpoint.__new__(Endpoint)
+            ep.uid, ep.nick = "a" * 32, "local"
+            ep.slots, ep.by_uid = {}, {}
+            ep.slot_for = lambda uid: None
+            ep.resolve = lambda target: None
+            ep.offline = OfflineOutbox(str(Path(tmp) / "outbox"), emitted)
+            peer_uid = "b" * 32
+            result = ep.command(dict(op="offer", target="nwt:" + peer_uid, path=str(src)))
+            self.assertEqual(result, "offline-queued")
+            self.assertEqual(ep.offline.pending_uids(), {peer_uid})
+
+    def test_replayed_offline_file_is_upgraded_to_active_send(self):
+        """On replay the 1009 offer is followed by 1010 OP=2 (主动发送).
+
+        A receiver with auto-receive stores it without clicking; a rejected
+        upgrade falls back to the ordinary offer so the file is never lost.
+        """
+        uid, ip = "b" * 32, "127.0.0.2"
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "report.txt"
+            src.write_bytes(b"queued payload")
+            signals, emitted = [], Mock()
+            files = Files("127.0.0.1", emitted, lambda *a: signals.append(a) or True)
+            self.addCleanup(files.close)
+            self.assertEqual(files.offer(uid, ip, str(src), "report.txt", "q" * 32,
+                                         direct=lambda u, i: True), "ok")
+            self.assertEqual([s[1] for s in signals], [1009, 1010])
+            offer_xml = ElementTree.fromstring(signals[0][2])
+            op_xml = ElementTree.fromstring(signals[1][2])
+            self.assertEqual(op_xml.tag, "X_OPERATE_SEND_FILE")
+            self.assertEqual(op_xml.findtext("OP"), "2")
+            self.assertEqual(op_xml.findtext("TASK_ID"), offer_xml.findtext("TASK_ID"))
+            directed = [c.kwargs for c in emitted.call_args_list if c.args == ("fileDirect",)]
+            self.assertEqual(len(directed), 1)
+            self.assertTrue(files.tasks[directed[0]["key"]]["direct"])
+
+        # Permission denied: keep the normal offer, no OP=2, task still live.
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "report.txt"
+            src.write_bytes(b"queued payload")
+            signals, emitted = [], Mock()
+            files = Files("127.0.0.1", emitted, lambda *a: signals.append(a) or True)
+            self.addCleanup(files.close)
+            self.assertEqual(files.offer(uid, ip, str(src), "report.txt", "q" * 32,
+                                         direct=lambda u, i: False), "ok")
+            self.assertEqual([s[1] for s in signals], [1009])
+            self.assertFalse([c for c in emitted.call_args_list if c.args == ("fileDirect",)])
+            self.assertEqual(len(files.tasks), 1)
+
+    def test_replay_offline_wires_active_send_permission(self):
+        """Endpoint.flush uses replay_offline, so a permitted peer gets OP=2."""
+        uid, ip = "b" * 32, "127.0.0.2"
+        with tempfile.TemporaryDirectory() as d, patch("endpoint.emit") as emitted:
+            src = Path(d) / "report.txt"
+            src.write_bytes(b"payload")
+            ep = Endpoint.__new__(Endpoint)
+            ep.uid, ep.nick = "a" * 32, "local"
+            ep.slots, ep.by_uid = {}, {}
+            ep.send_slot = Mock(return_value=True)
+            ep.files = Files("127.0.0.1", emitted, lambda u, c, x: ep.send_slot(0, c, x))
+            self.addCleanup(ep.files.close)
+            ep.offline = OfflineOutbox(str(Path(d) / "outbox"), emitted)
+            self.assertEqual(ep.offline.enqueue(uid, "report.txt", str(src)), "offline-queued")
+            src.unlink()
+            ep.can_request_direct = lambda u, i: u == uid and i == ip
+            item = next(iter(ep.offline.items.values()))
+            self.assertEqual(ep.offline.flush(uid, ip, item["at"] + 1, ep.replay_offline), 1)
+            self.assertEqual([c.args[1] for c in ep.send_slot.call_args_list], [1009, 1010])
+            self.assertEqual(ep.offline.items, {})
 
     def test_late_discovery_only_registers_matching_sessions(self):
         uid, ip = "b" * 32, "127.0.0.2"
@@ -670,6 +1176,42 @@ class NativeTest(unittest.TestCase):
                 self.assertEqual(call.args[2], doc("X_OPERATE_SEND_FILE", fields(TASK_ID=task_id, OP=2)))
             self.assertEqual(ep.command(dict(op="cancel", key=key)), "ok")
             self.assertEqual(ep.command(request), "file-unavailable")
+
+    def test_direct_send_falls_back_for_profile_miss_native_peer(self):
+        """A 3045-style peer whose 1000 profile never decodes has no ACTIVE_SEND
+        bit, but it still speaks the native direct-send (主动发送) command. The
+        contact must advertise directFile and allow request_direct, matching the
+        caps_unknown fallback already used for file/group/nudge. An explicit
+        ACTIVE_SEND=0 from a decodable profile remains authoritative.
+        """
+        uid, ip = "a" * 32, "127.0.0.2"
+        conf = dict(uid="b" * 32, nick="发送方", bind="127.0.0.1", targets=[ip],
+                    discoveryPort=0, enetPort=0)
+        with patch("endpoint.emit") as event, closing(Endpoint(conf)) as ep:
+            # Registered contact whose 1000 profile never decoded: no capability
+            # bits at all (no profile_caps_seen, no filePort, no directFile).
+            peer = ep.slots[0] = dict(ip=ip, port=9012, uid=uid, name="接收方")
+            ep.by_uid[uid] = 0
+            ep.publish_peer(peer)
+            published = event.call_args.kwargs
+            self.assertTrue(published["file"])
+            self.assertTrue(published["directFile"])
+            self.assertTrue(published["groupChat"])
+            self.assertTrue(published["nudge"])
+            self.assertTrue(ep.can_request_direct(uid, ip))
+
+        # A decodable profile with ACTIVE_SEND=0 is the one authoritative denial.
+        explicit_off = encode_payload(1000, profile("接收方", "c" * 32, 9001, allow_direct=False))
+        with patch("endpoint.emit") as event, closing(Endpoint(conf)) as ep:
+            peer = ep.slots[0] = dict(ip=ip, port=9012, card=uid)
+            ep.on_data(0, peer, explicit_off)
+            self.assertTrue(peer.get("profile_caps_seen"))
+            self.assertFalse(peer.get("directFile"))
+            peer["uid"] = uid
+            ep.by_uid[uid] = 0
+            ep.publish_peer(peer)
+            self.assertFalse(event.call_args.kwargs["directFile"])
+            self.assertFalse(ep.can_request_direct(uid, ip))
 
     def test_late_ready_does_not_restore_revoked_direct_permission(self):
         uid, ip = "a" * 32, "127.0.0.2"
@@ -1192,6 +1734,34 @@ class NativeTest(unittest.TestCase):
             ],
         )
         self.assertIsNone(parse_doc(1004, b"<!DOCTYPE x><X_SEND_MSG/>"))
+
+    def test_parse_doc_decodes_gbk_classic_profile(self):
+        """3.4.3045 on GBK-based Chinese systems encodes the XML in GBK while
+        3.4.3055 uses UTF-8. The profile name must survive both, otherwise the
+        contact stays stuck on its IP with no name. UTF-8 must stay the fast path."""
+        gbk_xml = profile("张三", "c" * 32).encode("gbk")
+        root = parse_doc(1000, gbk_xml)
+        self.assertIsNotNone(root)
+        self.assertEqual(root.findtext("INFO/NAME"), "张三")
+
+        # A valid UTF-8 profile is still parsed as UTF-8 (emoji survives).
+        utf8_xml = profile("李四😀", "c" * 32).encode("utf-8")
+        root = parse_doc(1000, utf8_xml)
+        self.assertEqual(root.findtext("INFO/NAME"), "李四😀")
+
+        # Some 3045 builds spell the handshake root differently and keep the
+        # nickname outside INFO/NAME; both variants must still yield a name.
+        alias = profile("赵六", "c" * 32).replace("X_HANDSHARK", "X_HANDSHAKE").encode("gbk")
+        root = parse_doc(1000, alias)
+        self.assertEqual(root.findtext("INFO/NAME"), "赵六")
+        shifted = '<X_HANDSHARK docver="1"><NAME>钱七</NAME></X_HANDSHARK>'.encode("gbk")
+        self.assertEqual(parse_doc(1000, shifted).findtext("NAME"), "钱七")
+
+        # Chat text in GBK from the same legacy build must decode too.
+        msg = text_doc("王五：你好", "1").encode("gbk")
+        root = parse_doc(1004, msg)
+        self.assertIsNotNone(root)
+        self.assertEqual(read_content(root)[1], [{"kind": "text", "text": "王五：你好"}])
 
     def test_original_picker_in_private_and_group_chat(self):
         self.assertEqual({key for key in STOCK_FACES if key.isdigit()}, {str(i) for i in range(1251, 1335)})

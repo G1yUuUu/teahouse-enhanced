@@ -411,6 +411,7 @@ if (!gotLock) {
     root: nwtRoot,
     python: app.isPackaged ? join(nwtRoot, 'python', process.platform === 'win32' ? 'python.exe' : 'bin/python3.11') : undefined,
     groupFile: join(app.getPath('userData'), 'nwt-groups.json'),
+    offlineOutboxDir: join(app.getPath('userData'), 'data', 'nwt-offline'),
     directReceiveDir: () => {
       const config = appState?.config
       if (!config?.allowDirectFileSend) return
@@ -418,6 +419,7 @@ if (!gotLock) {
     },
     scanScope: () => ({ scanRanges: appState?.config.scanRanges ?? [], manualPeers: appState?.config.manualPeers ?? [] }),
     identity: () => ({ nick: appState?.config.nick || 'Teahouse', uid: (appState?.nodeId || '').replace(/-/g, '') }),
+    onDiagnostic: stage => diagnostics.record('network.listen', { kind: 'udp', mode: 'native', reason: stage }),
     onNudge: shakeMainWindowForNudge, changed: nwtChanged
   })
   let nwt: NativeSession | NwtSession = legacyNwt
@@ -2207,6 +2209,10 @@ if (!gotLock) {
   ipcMain.handle(IpcChannels.nwtCancelFile, (event, id: unknown) => {
     if (!mainWindow || event.sender !== mainWindow.webContents || isQuitting) return 'disabled'
     return nwt.cancelFile(id)
+  })
+  ipcMain.handle(IpcChannels.nwtCancelOfflineFile, (event, key: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || isQuitting || nwt !== nativeNwt) return 'disabled'
+    return nativeNwt.cancelOfflineFile(key)
   })
   ipcMain.handle(IpcChannels.nwtDeclineFile, (event, id: unknown) => {
     if (!mainWindow || event.sender !== mainWindow.webContents || isQuitting) return 'disabled'

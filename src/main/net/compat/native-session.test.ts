@@ -150,6 +150,42 @@ describe('native received files', () => {
   })
 })
 
+describe('内网通离线发送文件（上线补发）', () => {
+  it('queued 文件生成等待卡片，上线补发后由在线传输卡片接管，取消可清除', async () => {
+    const { session, event, commands } = await start()
+    const queueKey = 'a'.repeat(32)
+    event({ event: 'fileQueued', uid, ip: '192.0.2.1', key: queueKey, name: '季报.pdf', size: 2048 })
+    const queued = session.snapshot().messages.find(m => m.id === queueKey)
+    expect(queued?.file).toMatchObject({ name: '季报.pdf', size: 2048, state: 'queued', queueKey })
+    // 重复公告（helper 重启恢复）不会生成第二张卡片。
+    event({ event: 'fileQueued', uid, ip: '192.0.2.1', key: queueKey, name: '季报.pdf', size: 2048 })
+    expect(session.snapshot().messages.filter(m => m.id === queueKey)).toHaveLength(1)
+
+    // 上线补发：先到 file（新传输卡片），再到 fileDequeued（移除排队卡片）。
+    const liveKey = 'native-file/out/' + uid + '/123'
+    event({ event: 'file', uid, ip: '192.0.2.1', key: liveKey, name: '季报.pdf', size: 2048, state: 'waiting', direction: 'out' })
+    event({ event: 'fileDequeued', uid, queueKey, key: liveKey })
+    expect(session.snapshot().messages.some(m => m.id === queueKey)).toBe(false)
+    expect(session.snapshot().messages.some(m => m.id.startsWith(liveKey))).toBe(true)
+
+    // 补发时 helper 自动追加 1010 OP=2（主动发送）；fileDirect 事件把卡片
+    // 标成已请求，避免再显示多余的「直接发送」按钮。
+    const replayed = session.snapshot().messages.find(m => m.id.startsWith(liveKey))
+    expect(replayed?.file?.directRequested).toBeUndefined()
+    event({ event: 'fileDirect', uid, key: liveKey })
+    expect(session.snapshot().messages.find(m => m.id.startsWith(liveKey))?.file?.directRequested).toBe(true)
+
+    // 取消排队：发送 cancelOffline 命令并移除卡片。
+    const cancelKey = 'c'.repeat(32)
+    event({ event: 'fileQueued', uid, ip: '192.0.2.1', key: cancelKey, name: '备忘.txt', size: 10 })
+    const cancel = session.cancelOfflineFile(cancelKey)
+    expect(commands.some(c => c.op === 'cancelOffline' && c.key === cancelKey)).toBe(true)
+    event({ event: 'reply', req: (commands.find(c => c.op === 'cancelOffline') as { req: number }).req, result: 'ok' })
+    expect(await cancel).toBe('ok')
+    expect(session.snapshot().messages.some(m => m.id === cancelKey)).toBe(false)
+  })
+})
+
 describe('内网通私聊文件直发', () => {
   const peer = { event: 'peer', uid, ip: '192.0.2.1', name: '张明', file: true, directFile: true }
   const key = 'native-file/out/' + uid + '/12'

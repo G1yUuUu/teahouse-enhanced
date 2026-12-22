@@ -19,6 +19,8 @@ interface Options {
   root: string
   python?: string
   groupFile: string
+  /** Persistent directory for classic-style offline (send-when-present) files. */
+  offlineOutboxDir?: string
   identity: () => { nick: string; uid: string }
   directReceiveDir?: () => { path: string; useDefault: boolean } | undefined
   changed: () => void
@@ -27,11 +29,13 @@ interface Options {
   interfaces?: () => LanInterface[]
   /** undefined = automatic, '' = configured adapter unavailable. */
   adapterAddress?: () => string | undefined
+  /** Optional sink for native handshake diagnostics (stage name, no addresses). */
+  onDiagnostic?: (stage: string) => void
 }
 type FileState = NonNullable<NwtMessage['file']>['state']
 const maxImageBytes = NWT_MAX_INLINE_IMAGE_BYTES
 const imageChunkBytes = 48 * 1024
-const fileStates = new Set<FileState>(['offered', 'saving', 'saved', 'failed', 'waiting', 'served', 'expired', 'declined', 'cancelled'])
+const fileStates = new Set<FileState>(['offered', 'saving', 'saved', 'failed', 'waiting', 'served', 'expired', 'declined', 'cancelled', 'queued'])
 const id = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{32}$/.test(s)
 const identityKey = (uid: string): string => 'nwt:' + uid
 
@@ -66,8 +70,20 @@ export class NativeSession {
   private acks = new Map<string, NodeJS.Timeout>()
   private incomingNudges = new Map<string, number[]>()
   private outgoingNudges = new Map<string, number[]>()
+  private handshakeStages = new Map<string, string>()
+  private helperDiagnostics: string[] = []
 
   constructor(private readonly opts: Options) {}
+
+  /** Emit each distinct handshake stage once per uid to the optional diagnostic sink. */
+  private reportHandshake(stage: string, ip: string): void {
+    if (!['no-ready', 'card-mismatch', 'no-name', 'ready', 'complete', 'compat', 'name-2425',
+      'ipmsg-probe', 'ipmsg-reply', 'ipmsg-decode', 'profile-miss', 'peer-2425'].includes(stage)) return
+    if (this.handshakeStages.get(ip) === stage) return
+    this.handshakeStages.set(ip, stage)
+    if (this.handshakeStages.size > 4096) this.handshakeStages.clear()
+    this.opts.onDiagnostic?.(stage)
+  }
 
   /** Older releases saved group rosters even when their message history was memory-only. */
   restoreGroupContacts(): void {
@@ -127,7 +143,9 @@ export class NativeSession {
       .map(({ address, netmask }) => ({ address, netmask }))
     return { ...this.opts.identity(), ...this.opts.scanScope?.(),
       directReceiveDir: destination?.path ?? '', createDirectDir: destination?.useDefault === true,
-      targets: [...this.targets], interfaces }
+      offlineOutboxDir: this.opts.offlineOutboxDir ?? '',
+      targets: [...this.targets], interfaces, diagnostics: typeof this.opts.onDiagnostic === 'function',
+      compatLegacy: true }
   }
 
   private cachedAddresses(): [string, string][] {
@@ -173,7 +191,19 @@ export class NativeSession {
     const python = this.opts.python ?? (process.platform === 'win32' ? 'python' : 'python3')
     const child = spawn(python, ['-I', '-B', '-u', join(this.opts.root, 'endpoint.py')], { stdio: 'pipe', windowsHide: true })
     this.child = child
-    child.stderr.resume()
+    this.helperDiagnostics = []
+    this.handshakeStages.clear()
+    // Keep a bounded, sanitized tail of helper stderr. The helper only writes
+    // tracebacks here; capture a small fixed set of safe markers so a failed
+    // handshake (e.g. a missing/incompatible enet.so) is diagnosable instead of
+    // silently discarded. Never forward arbitrary stderr text to the UI.
+    createInterface({ input: child.stderr }).on('line', line => {
+      if (this.child !== child || line.length > 512) return
+      const marker = /\b(ImportError|OSError|Traceback|enet-bind|enet|permission denied|not found|cannot open)\b/i.exec(line)
+      if (marker && this.helperDiagnostics.length < 16) {
+        this.helperDiagnostics.push(marker[1].slice(0, 32))
+      }
+    })
     child.stdin.on('error', () => {})
     return new Promise(resolve => {
       const startup = setTimeout(() => child.kill(), 6500)
@@ -207,6 +237,7 @@ export class NativeSession {
         this.child = undefined
         this.running = false
         this.error ||= 'network'
+        for (const marker of this.helperDiagnostics) this.opts.onDiagnostic?.('helper:' + marker)
         clearInterval(this.refreshTimer)
         this.resetPeerVersions()
         for (const [uid, peer] of this.peers) {
@@ -462,6 +493,16 @@ export class NativeSession {
       this.opts.history?.()?.contact(group)
       return
     }
+    if (e.event === 'fileDirect' && typeof e.key === 'string') {
+      // A replayed offline file was upgraded to 主动发送 (1010 OP=2) on our
+      // behalf. Mark it so the card does not offer a redundant "直接发送".
+      const m = this.activeFiles.get(e.key)
+      if (m?.file && m.file.state === 'waiting') {
+        m.file.directRequested = true
+        this.opts.changed()
+      }
+      return
+    }
     if (e.event === 'fileProgress') {
       // Only the live snapshot needs progress. Avoid rewriting history on every chunk.
       const file = typeof e.key === 'string' ? this.activeFiles.get(e.key)?.file : undefined
@@ -496,8 +537,50 @@ export class NativeSession {
       }
       return
     }
+    if (e.event === 'handshake' && typeof e.stage === 'string' && validNwtTarget(e.ip)) {
+      this.reportHandshake(e.stage, e.ip)
+      return
+    }
     if (!id(e.uid)) return
     const at = Date.now(), uid = e.uid, conversation = identityKey(uid)
+    if (e.event === 'fileQueued' && typeof e.key === 'string' && typeof e.name === 'string' && typeof e.size === 'number') {
+      // Classic-style offline file: staged locally, pushed over the ordinary
+      // 1009 offer once this peer is reachable again. The queue key is unique,
+      // so repeat announcements after a helper restart are deduplicated.
+      if (!this.opts.history?.()?.get(e.key) && !this.messages.some(m => m.id === e.key)) {
+        const ip = validNwtTarget(e.ip) ? e.ip : (this.peers.get(uid)?.ip ?? '')
+        this.add({ id: e.key, ip, at, conversation, text: '', state: 'sent',
+          file: { name: e.name, size: e.size, state: 'queued', queueKey: e.key } })
+      }
+      return
+    }
+    if (e.event === 'fileDequeued' && typeof e.queueKey === 'string') {
+      // The queued file was handed to the live transfer; a normal `file` event
+      // emitted just before this now represents it.
+      const queued = this.messages.find(m => m.id === e.queueKey)
+      if (queued) {
+        this.messages = this.messages.filter(x => x !== queued)
+        this.opts.history?.()?.remove(e.queueKey)
+      }
+      return
+    }
+    if (e.event === 'profileName' && typeof e.name === 'string' && e.name && validNwtTarget(e.ip)) {
+      // The name arrived in X_HANDSHARK but the full handshake did not complete.
+      // Replace the IP placeholder so the contact is identifiable, but do NOT
+      // set online/chatConnected: those still require card + READY + name.
+      let p = this.peers.get(uid)
+      if (!p) {
+        const known = this.opts.history?.()?.findContact(identityKey(uid))
+        p = known && 'uid' in known ? { ...known, online: false } : { uid, ip: e.ip, name: e.ip, client: 'nwt', group: '', online: false, seen: at }
+        this.peers.set(uid, p)
+      }
+      if (p.name !== e.name) {
+        p.name = e.name
+        this.opts.history?.()?.contact(p)
+      }
+      this.peerVersions.set(uid, ++this.peersRevision)
+      return
+    }
     let p = this.peers.get(uid)
     if (e.event === 'present' && validNwtTarget(e.ip) && isKnownNwtPeer(p)) {
       const moved = e.ip !== p.ip
@@ -674,6 +757,20 @@ export class NativeSession {
     const peer = this.contact(target)
     return this.running && isKnownNwtPeer(peer) && peer.supportsFile
       ? this.request('offer', { target: identityKey(peer.uid), path }) : Promise.resolve('file-unavailable')
+  }
+  /** Cancel a file waiting in the offline outbox (classic-style offline send). */
+  async cancelOfflineFile(key: unknown): Promise<NwtResult> {
+    if (typeof key !== 'string' || !/^[a-f0-9]{32}$/.test(key)) return 'file-unavailable'
+    if (!this.running) return 'disabled'
+    const result = await this.request('cancelOffline', { key })
+    if (result === 'ok') {
+      const queued = this.messages.find(m => m.id === key)
+      if (queued) {
+        this.messages = this.messages.filter(x => x !== queued)
+        this.opts.history?.()?.remove(key)
+      }
+    }
+    return result
   }
   private activeFile(id: unknown) {
     for (const entry of this.activeFiles) if (entry[1].id === id) return entry

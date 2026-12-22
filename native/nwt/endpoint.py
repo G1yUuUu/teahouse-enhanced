@@ -20,8 +20,9 @@ from itertools import chain
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_transport import Transport
+from ipmsg import IPMSG_PORT, decode_presence, encode_entry
 from presence import PresenceChecks
-from files import Files, configured_directory
+from files import Files, OfflineOutbox, configured_directory
 from images import Images, MAX_IMAGE
 from groups import Groups
 from wire import (
@@ -47,6 +48,14 @@ from wire_codec import decode_payload, encode_payload
 
 def emit(event, **data):
     print(json.dumps(dict(event=event, **data), ensure_ascii=True, separators=(",", ":")), flush=True)
+
+
+# Reasons why the native handshake has not produced a usable peer yet. Kept as a
+# closed set so the parent process can log them without forwarding arbitrary data.
+HANDSHAKE_STAGES = (
+    "no-ready", "card-mismatch", "no-name", "ready", "complete", "compat", "name-2425",
+    "ipmsg-probe", "ipmsg-reply", "ipmsg-decode", "profile-miss", "peer-2425",
+)
 
 
 MAX_CONTACTS = 4096
@@ -76,6 +85,20 @@ class Endpoint:
         self.uid, self.nick = conf["uid"], conf["nick"][:128]
         if not valid_id(self.uid) or not self.nick:
             raise ValueError("identity")
+        self.diagnostics = bool(conf.get("diagnostics"))
+        # Legacy Classic builds (seen with 3.4.3045) open the ENet session and
+        # send the 1000 profile but never send 1018 X_READY. Anchor registration
+        # on the uid from UDP 9011 discovery instead of stalling at "no-ready".
+        # Off by default; the desktop enables it for native mode.
+        self.compat_legacy = bool(conf.get("compatLegacy"))
+        # UDP 2425 presence fallback: classic clients answer an IPMSG ENTRY
+        # query with their display name even when the ENet 9012 handshake never
+        # completes. Native mode does not otherwise use 2425, so the socket is
+        # free. This is the same channel that made Feige/Feiq mode show names.
+        self.ipmsg = None
+        self.ipmsg_seq = 0
+        self.ipmsg_names = {}  # uid -> name already emitted from 2425
+        self.next_ipmsg_probe = 0
         self.instance = uuid.uuid4().hex[:16]
         self.corp = hashlib.sha256(("teahouse-nwt-corp/" + self.uid).encode()).hexdigest()[:32]
         self.local_port, self.net_port = conf.get("discoveryPort", 9011), conf.get("enetPort", 9012)
@@ -121,8 +144,30 @@ class Endpoint:
             self.files = Files(bind, emit, self.send_to)
             startup.callback(self.files.close)
             self.files.direct_dir = configured_directory(conf)
+            self.offline = OfflineOutbox(conf.get("offlineOutboxDir"), emit)
+            startup.callback(self.offline.close)
             self.images = Images(bind, self.image_complete, self.request_image_reverse, self.avatar_complete)
             startup.pop_all()
+        # Bind the 2425 presence socket on the same adapter. If another local
+        # client already owns the port, skip the fallback quietly — native mode
+        # discovery/chat must keep working regardless. NWT_NO_IPMSG lets the
+        # test suite disable the fallback so parallel helper processes do not
+        # share the wildcard 2425 port.
+        try:
+            if os.environ.get("NWT_NO_IPMSG"):
+                raise OSError("ipmsg disabled")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind((bind, IPMSG_PORT))
+            sock.setblocking(False)
+            self.ipmsg = sock
+        except OSError:
+            try:
+                sock.close()
+            except (OSError, UnboundLocalError):
+                pass
+
         self.next_announce = 0
         self.cold_retries = 2
         self.next_heartbeat = 0
@@ -298,6 +343,85 @@ class Endpoint:
                 if peer["ip"] in announced_ips and not peer.get("uid"):
                     self.register(slot, peer)
 
+    def ipmsg_tick(self, now):
+        """Ask discovered peers for their name over UDP 2425 and read replies.
+
+        Classic 3.4.x clients (notably 3.4.3045) answer an IPMSG ENTRY with an
+        ANSWER carrying the display name, even if the ENet 9012 handshake never
+        completes. This is the exact channel Feige/Feiq mode relies on. Names
+        learned here are emitted via profileName and associated with the uid
+        from UDP 9011 discovery, so the renderer can show a real name while
+        online/chat state still requires the full handshake.
+        """
+        sock = self.ipmsg
+        if sock is None:
+            return
+        # Drain replies first.
+        for _ in range(128):
+            try:
+                data, (ip, _port) = sock.recvfrom(32768)
+            except (BlockingIOError, ConnectionResetError):
+                break
+            except OSError:
+                break
+            # Diagnostic breadcrumbs are stage names only: no payload, name or
+            # address is ever forwarded beyond the local diagnostic logger.
+            if getattr(self, "diagnostics", False) and ip in self.announced:
+                emit("handshake", ip=ip, stage="ipmsg-reply", slot=-1)
+            parsed = decode_presence(data)
+            if not parsed:
+                continue
+            if getattr(self, "diagnostics", False) and ip in self.announced:
+                emit("handshake", ip=ip, stage="ipmsg-decode", slot=-1)
+            _mode, name = parsed
+            announced = self.announced.get(ip)
+            if not announced:
+                continue
+            uid = announced[0]
+            if not valid_id(uid) or uid == self.uid or name == ip:
+                continue
+            if self.ipmsg_names.get(uid) == name:
+                continue
+            self.ipmsg_names[uid] = name
+            if len(self.ipmsg_names) > 4096:
+                self.ipmsg_names.clear()
+            # Record the name on any live slot too, so register() can complete
+            # if the missing X_HANDSHARK was the only blocker.
+            for slot, s in list(self.slots.items()):
+                if s.get("ip") == ip and not s.get("name"):
+                    s["name"] = name
+                    # A name alone is not enough: the renderer only clears
+                    # "waiting for profile" and enables chat on the `peer`
+                    # event emitted by a successful register(). The 1000
+                    # profile can be undecodable (profile-miss) on these classic
+                    # builds, yet the slot may already hold a matched card+READY
+                    # pair. Re-run register() now so that this peer becomes a
+                    # real, sendable contact instead of a name-only placeholder.
+                    self.register(slot, s)
+            emit("profileName", uid=uid, ip=ip, name=name)
+            if self.diagnostics:
+                emit("handshake", ip=ip, stage="name-2425", slot=-1)
+                if uid in getattr(self, "by_uid", {}):
+                    emit("handshake", ip=ip, stage="peer-2425", slot=-1)
+        # Periodically probe discovered peers that we have no name for yet.
+        if now >= self.next_ipmsg_probe and self.announced:
+            host = socket.gethostname()
+            for ip, (uid, _t, _port) in list(self.announced.items()):
+                if uid == self.uid or uid in self.ipmsg_names:
+                    continue
+                try:
+                    self.ipmsg_seq = (self.ipmsg_seq + 1) & 0xFFFFFFFF or 1
+                    # Send both dialects: ordinary Feige/Feiq accepts "1", while
+                    # 内网通 3.4.x may only answer the "1@shiyeline" ENTRY. The
+                    # decoder accepts either ANSWER form, so one reply is enough.
+                    sock.sendto(encode_entry(self.ipmsg_seq, "teahouse", host, self.nick), (ip, IPMSG_PORT))
+                    sock.sendto(encode_entry(self.ipmsg_seq, "teahouse", host, self.nick, vendor=True), (ip, IPMSG_PORT))
+                    if getattr(self, "diagnostics", False):
+                        emit("handshake", ip=ip, stage="ipmsg-probe", slot=-1)
+                except OSError:
+                    break
+            self.next_ipmsg_probe = now + 3
+
     def dial_contacts(self, now):
         # A scan reply can be the only beacon from a routed peer. Retry locally
         # until it expires, pacing handshakes so chat and inbound connections progress.
@@ -385,6 +509,46 @@ class Endpoint:
         self.images.forget(uid)
         emit("offline", uid=uid)
 
+    def offer_name(self, s, name):
+        """Emit a display name learned from X_HANDSHARK even if the handshake stalls.
+
+        Uses the uid learned from UDP 9011 discovery so the renderer can replace
+        the placeholder IP. This is deliberately a separate event from "peer":
+        it never flips online/presence/chat state, which still requires the full
+        card + READY + name handshake to succeed.
+        """
+        if s.get("name_offered"):
+            return
+        uid = s.get("uid") or s.get("ready") or s.get("card")
+        if not uid:
+            announced = self.announced.get(s["ip"])
+            uid = announced[0] if announced else None
+        if not uid or not valid_id(uid) or name == s["ip"]:
+            return
+        s["name_offered"] = True
+        emit("profileName", uid=uid, ip=s["ip"], name=name)
+
+    def register_stage(self, slot, s, card, uid):
+        """Classify why a handshake has not completed, for operator diagnostics.
+
+        Throttled per slot: tick() retries handshakes continuously, so emitting on
+        every attempt would flood the pipe. Only a changed stage is reported.
+        """
+        if not uid:
+            stage = "no-ready"
+        elif not card:
+            stage = "no-ready"
+        elif uid != card:
+            stage = "card-mismatch"
+        elif not s.get("name"):
+            stage = "no-name"
+        else:
+            stage = "ready"
+        if s.get("stage") != stage:
+            s["stage"] = stage
+            if getattr(self, "diagnostics", False):
+                emit("handshake", ip=s["ip"], stage=stage, slot=slot)
+
     def register(self, slot, s):
         announced = self.announced.get(s["ip"])
         # The classic client can omit its type-4 card on the surviving direction
@@ -392,7 +556,27 @@ class Endpoint:
         card = s.get("card") or (announced[0] if announced and s["port"] == announced[2] else None)
         uid = s.get("ready")
         if not uid or uid != card or not s.get("name") or s.get("uid") == uid:
-            return
+            # Legacy Classic builds (seen with 3.4.3045) open the ENet session
+            # and send the 1000 profile but never send 1018 X_READY, so `uid` —
+            # which only comes from READY — stays empty and the contact was
+            # stuck showing its IP forever. When explicitly enabled, register on
+            # the uid that UDP 9011 discovery already validated for this IP;
+            # discovery is the identity anchor of the strict path too, so this
+            # does not widen the trust boundary. Real conflicts are still
+            # rejected: a differing READY/card, an already-bound slot or a
+            # missing discovery anchor all fall through to the normal path.
+            if (
+                getattr(self, "compat_legacy", False) and not uid and s.get("name")
+                and not s.get("uid") and announced and valid_id(announced[0])
+                and (not s.get("card") or s.get("card") == announced[0])
+            ):
+                uid = announced[0]
+                s["stage"] = "compat"
+                if getattr(self, "diagnostics", False):
+                    emit("handshake", ip=s["ip"], stage="compat", slot=slot)
+            else:
+                self.register_stage(slot, s, card, uid)
+                return
         active = self.slot_for(uid)
         if active is not None and self.slots[active]["ip"] != s["ip"]:
             return
@@ -413,20 +597,42 @@ class Endpoint:
         self.awaiting_profiles.discard(uid)
         self.retry_at.pop(s["ip"], None)
         self.publish_peer(s)
+        # A peer that just came online may have queued offline files. Replay
+        # them now instead of waiting for the next periodic tick.
+        outbox = getattr(self, "offline", None)
+        if outbox is not None and outbox.items:
+            outbox.flush(uid, s["ip"], time.monotonic(), self.replay_offline)
         if active is None:
             self.groups.connected(uid)
 
     def publish_peer(self, s):
         active = self.slots[self.slot_for(s["uid"])]
+        # A 3045 peer can complete card+READY+name registration while its 1000
+        # profile never decodes (profile-miss). Those builds still speak the
+        # standard file-transfer and window-nudge commands, so an unknown
+        # capability set must not strip the contact down to chat + screenshots.
+        # Only assume the defaults when no decodable 1000 was ever seen; an
+        # explicit capability bit from a real profile always wins.
+        caps_unknown = not s.get("profile_caps_seen")
+        # Active/direct send is the classic 内网通 "主动发送": the sender pushes
+        # the file into the receiver's fixed auto-receive directory without the
+        # receiver clicking 接收. It is signalled by ACTIVE_SEND in the 1000/1003
+        # profile. A 3045 peer can register (card+READY+name) while its profile
+        # never decodes, so the bit is unavailable; just like file/group/nudge,
+        # an unknown capability set must not strip this feature. Only an explicit
+        # ACTIVE_SEND=0 from a decodable profile is authoritative.
+        direct_file = bool(active.get("directFile"))
+        if not s.get("profile_caps_seen") and not direct_file:
+            direct_file = True
         emit(
             "peer",
             ip=s["ip"],
             uid=s["uid"],
             name=s["name"],
-            file=bool(s.get("filePort")),
-            directFile=bool(active.get("filePort") and active.get("directFile")),
-            groupChat=s.get("groupChat", False),
-            nudge=s.get("nudge", False),
+            file=bool(s.get("filePort")) or caps_unknown,
+            directFile=direct_file,
+            groupChat=s.get("groupChat", False) or caps_unknown,
+            nudge=s.get("nudge", False) or caps_unknown,
             avatar=s["avatar"][1] if s.get("avatar") else None,
         )
 
@@ -445,8 +651,24 @@ class Endpoint:
 
     def can_request_direct(self, uid, ip):
         peer = self.slots.get(self.slot_for(uid))
-        return bool(peer and peer.get("uid") == uid and peer["ip"] == ip and self.allowed(ip)
-                    and peer.get("filePort") and peer.get("directFile"))
+        if not (peer and peer.get("uid") == uid and peer["ip"] == ip and self.allowed(ip)):
+            return False
+        # The sender pushes into the receiver's own auto-receive directory using
+        # OUR TCP port (same as offer), so the peer's filePort is irrelevant.
+        # Match publish_peer(): a decodable profile with ACTIVE_SEND=0 is the
+        # only authoritative denial; unknown capability defaults to allowed.
+        if peer.get("directFile"):
+            return True
+        return not peer.get("profile_caps_seen")
+
+    def replay_offline(self, uid, ip, path, name, queue_key):
+        """Replay a queued file with the 主动发送 upgrade enabled.
+
+        Matches OfflineOutbox.flush's ``replay`` signature. The receiver's
+        auto-receive directory decides whether the file lands without a click;
+        if the upgrade is rejected the ordinary offer still works.
+        """
+        return self.files.offer(uid, ip, path, name, queue_key, direct=self.can_request_direct)
 
     def remember(self, key):
         if key in self.seen:
@@ -506,18 +728,32 @@ class Endpoint:
         decoded = decode_payload(payload)
         root = parse_doc(cmd, decoded[1]) if decoded else None
         if root is None:
+            if cmd == 1000 and getattr(self, "diagnostics", False):
+                emit("handshake", ip=s["ip"], stage="profile-miss", slot=slot)
             return
         if cmd == 1000:
-            name = root.findtext("INFO/NAME", "").strip()[:128]
-            if not name:
-                return
+            # Older 3045 builds have been seen placing the display name outside
+            # INFO/NAME. Accept the common alternatives before giving up.
+            name = (
+                root.findtext("INFO/NAME") or root.findtext("NAME") or
+                root.findtext("USER_INFO/NAME") or root.findtext("USER/NAME") or ""
+            ).strip()[:128]
+            # The capability bits are independent of the nickname. A 3045 build
+            # can advertise a normal feature set while encoding the name in a
+            # path we do not recognise — dropping the whole packet because name
+            # is empty used to strip file/nudge/group support as well, leaving
+            # the contact with chat and screenshots only. Always decode and
+            # apply the capabilities first; only the name offer is conditional.
             s["progress"] = time.monotonic()
+            # A decodable 1000 packet is the authoritative source of capability
+            # bits. Mark it so peers whose profile never decodes can still get
+            # safe defaults in publish_peer() instead of losing every feature.
+            s["profile_caps_seen"] = True
             try:
                 port = socket.ntohs(int(root.findtext("NET/FILE_TRAN_TCP_PORT", "0")))
             except (ValueError, OverflowError):
                 port = 0
             s.update(
-                name=name,
                 avatar=user_face(root.find("INFO/USER_FACE")),
                 filePort=(
                     port
@@ -529,6 +765,21 @@ class Endpoint:
                 groupChat=root.findtext("FEATURE/QGROUP_MSG", "") not in ("", "0"),
             )
             self.set_direct_permission(s, active_send(root) is True)
+            if not name:
+                if getattr(self, "diagnostics", False):
+                    emit("handshake", ip=s["ip"], stage="profile-miss", slot=slot)
+                # Capabilities are applied even without a name; publish them on
+                # the next successful register so features are not lost.
+                self.register(slot, s)
+                return
+            # A 1000 X_HANDSHARK carries a trustworthy display name. The full
+            # handshake additionally needs a type-4 card and a 1018 READY whose
+            # uid matches. Some Classic builds (e.g. 3.4.3045) never finish that
+            # exchange, which left the contact stuck showing its IP forever.
+            # Surface the name as soon as it arrives, paired with the uid from
+            # UDP 9011 discovery, WITHOUT claiming the peer is online/chat-ready.
+            s["name"] = name
+            self.offer_name(s, name)
             if s.get("uid"):
                 self.publish_peer(s)
             self.register(slot, s)
@@ -648,6 +899,7 @@ class Endpoint:
         if now >= self.next_announce:
             self.announce()
         self.discover()
+        self.ipmsg_tick(now)
         self.checks.schedule(now, self.targets, self.by_uid)
         self.checks.send_due(now, self.should_probe, self.beacon)
         for kind, slot, ip, port, payload in self.net.events():
@@ -712,6 +964,16 @@ class Endpoint:
             self.feedback_at = {k: t for k, t in self.feedback_at.items() if now - t < 30}
             self.next_heartbeat = now + 5
         self.files.tick()
+        # Replay queued offline files to peers that are reachable again. The
+        # outbox paces itself (one attempt per second) and reuses the normal
+        # Files.offer path, so progress/completion events flow as usual.
+        outbox = getattr(self, "offline", None)
+        if outbox is not None and outbox.items:
+            outbox.expire(now)
+            for uid in list(outbox.pending_uids()):
+                ip = self.checks.addresses.get(uid) or self.present.get(uid)
+                if uid in self.by_uid and ip:
+                    outbox.flush(uid, ip, now, self.replay_offline)
         self.images.tick()
 
     def prioritize(self, uid, now):
@@ -748,7 +1010,13 @@ class Endpoint:
     def submit(self, m):
         now = time.monotonic()
         needed = {u for u in self.recipients(m) if u != self.uid and self.prioritize(u, now)}
-        if needed and len(self.waiting) < 128:
+        if m.get("op") == "offer":
+            # Offline files must be queued promptly, not after a 16s connect
+            # timeout. prioritize() above still starts a dial attempt; if that
+            # succeeds, register() replays the queued file on the live session.
+            # command() sends immediately when a slot already exists.
+            self.reply(m)
+        elif needed and len(self.waiting) < 128:
             self.waiting.append((now + CHAT_CONNECT_TIMEOUT, needed, m))
         else:
             self.reply(m)
@@ -861,7 +1129,16 @@ class Endpoint:
                 if not valid_id(uid):
                     return "group-unavailable"
                 slot = self.slot_for(uid)
-                if slot is None or not self.slots[slot].get("groupChat"):
+                if slot is None:
+                    return "group-unavailable"
+                peer = self.slots[slot]
+                # Keep the gate consistent with publish_peer(): a 3045 peer can
+                # register via card+READY+name while its 1000 profile never
+                # decodes, leaving no explicit groupChat bit. Such peers still
+                # speak the native QGROUP commands, so an unknown capability
+                # set must not block group creation. Only an explicit groupChat
+                # == False from a real profile is authoritative.
+                if not (peer.get("groupChat") or not peer.get("profile_caps_seen")):
                     return "group-unavailable"
             return self.groups.create(m.get("name"), invitees, self.nick, m.get("gid"))
         if op == "answerDirectFile":
@@ -870,6 +1147,10 @@ class Endpoint:
             return self.files.request_direct(m.get("key"), self.can_request_direct)
         if op in ("save", "saveNew", "cancel", "decline"):
             return self.files.action(m.get("key"), op, m.get("path"))
+        if op == "cancelOffline":
+            outbox = getattr(self, "offline", None)
+            key = m.get("key")
+            return "ok" if outbox is not None and outbox.cancel(key) else "file-unavailable"
         target = m.get("target", "")
         if op in ("text", "sendImage"):
             text = m.get("text", "")
@@ -920,12 +1201,30 @@ class Endpoint:
             return "partial-group" if delivered else "network"
         s = self.resolve(target)
         if not s:
+            # Offline file: the classic 内网通 client queues a file locally when
+            # its peer is unreachable and pushes it over the ordinary 1009 offer
+            # once that peer returns. Mirror this by staging the file bytes into
+            # the persistent outbox; replay needs no change on the receiver.
+            if op == "offer" and target.startswith("nwt:"):
+                uid = target[4:]
+                if valid_id(uid) and isinstance(m.get("path"), str):
+                    outbox = getattr(self, "offline", None)
+                    if outbox is not None:
+                        return outbox.enqueue(uid, os.path.basename(m["path"]), m["path"])
             return "peer-unreachable" if target.startswith("nwt:") else "disabled"
+        # A 3045 peer can register via card+READY+name while its 1000 profile
+        # never decodes, so the slot has no explicit filePort/nudge/groupChat
+        # bits. publish_peer() already advertises those capabilities as enabled
+        # for such "caps_unknown" peers; the send gates must match that contract
+        # or the UI offers a button that the helper then rejects.
+        caps_unknown = not s.get("profile_caps_seen")
         if op == "offer":
-            if not s.get("filePort"):
-                return "file-unavailable"
+            # Sending uses OUR own TCP file port: we push a 1009 offer over ENet
+            # and the receiver connects back to the port in our 1000 profile.
+            # The peer's filePort is irrelevant here; gating on it rejected
+            # every file to a profile-miss contact with "file-unavailable".
             return self.files.offer(s["uid"], s["ip"], m["path"])
-        if op == "nudge" and s.get("nudge"):
+        if op == "nudge" and (s.get("nudge") or caps_unknown):
             return (
                 "ok"
                 if self.send_to(s["uid"], 1007, doc("X_SEND_FLASH_SCREEN", fields(TYPE=1)))
@@ -943,6 +1242,12 @@ class Endpoint:
         self.discovery.close()
         if self.broadcast_listener is not None:
             self.broadcast_listener.close()
+        if getattr(self, "ipmsg", None) is not None:
+            try:
+                self.ipmsg.close()
+            except OSError:
+                pass
+            self.ipmsg = None
 
 
 def secrets_number():
@@ -987,6 +1292,12 @@ def run():
                 return
             endpoint.restore_contacts(batch["contacts"])
         emit("ready")
+        # Re-announce restored offline files so the renderer can rebuild their
+        # "waiting for peer" cards after a helper/app restart.
+        outbox = getattr(endpoint, "offline", None)
+        if outbox is not None:
+            for item in list(outbox.items.values()):
+                emit("fileQueued", key=item["key"], uid=item["uid"], name=item["name"], size=item["size"])
         for group in endpoint.groups.items.values():
             endpoint.groups.publish(group)
         while True:

@@ -1506,8 +1506,8 @@ async function confirmRemove(cidr: string): Promise<void> {
               <div class="about-row">
                 <dt>{{ tr('源码') }}</dt>
                 <dd>
-                  <button type="button" class="about-link" @click="openUrl('https://github.com/skyjt/teahouse')">
-                    github.com/skyjt/teahouse
+                  <button type="button" class="about-link" @click="openUrl('https://github.com/G1yUuUu/teahouse-enhanced')">
+                    github.com/G1yUuUu/teahouse-enhanced
                     <PantryIcon name="external" :size="13" />
                   </button>
                 </dd>

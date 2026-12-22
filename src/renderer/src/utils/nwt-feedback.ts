@@ -22,6 +22,7 @@ export const nwtErrors: Record<Exclude<NwtResult, 'ok'>, string> = {
   'directory-unsupported': '内网通会话暂不支持发送文件夹，请选择文件。',
   'direct-unavailable': '暂时无法直接发送，对方仍可手动接收。',
   'file-unavailable': '无法读取或发送所选文件。', 'offer-limit': '等待领取的附件已达上限，请稍后再试。',
+  'offline-queued': '对方当前不在线，文件已排队，上线后会自动发送。',
   'invalid-target': '请输入对端电脑的单播 IPv4 地址。', 'too-many': '最多可添加 32 个测试地址。',
   disabled: '请先开启兼容模式。', 'invalid-text': '请输入 1 至 4096 字节的文字。',
   encoding: '对端使用 GBK。请移除无法编码的字符后再发送。', network: '网络操作失败，请检查监听状态和对端地址。'
