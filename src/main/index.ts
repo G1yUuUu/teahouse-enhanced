@@ -2171,7 +2171,7 @@ if (!gotLock) {
     await nwtBoot
     if (!mainWindow || event.sender !== mainWindow.webContents || isQuitting) return 'disabled'
     const session = nwt
-    if (session instanceof NativeSession && !(kind === 'image' ? session.canSendImage(ip) : session.canOffer(ip))) return 'file-unavailable'
+    if (session instanceof NativeSession && !(kind === 'image' ? session.canSendImage(ip) : session.canOfferFile(ip))) return 'file-unavailable'
     if (session instanceof NwtSession && session.isNativeOnly(ip)) return 'native-only'
     if (kind !== undefined && kind !== 'image') return 'file-unavailable'
     let path: string | undefined

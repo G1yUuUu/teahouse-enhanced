@@ -9,7 +9,7 @@ import type { NwtHistory } from '../../store/nwt-history'
 import type { NudgeResult } from '../../../shared/ipc'
 import { NwtAvatars } from './avatars'
 import { inspectImageMetadata, isInlineImageMetadata } from '../../../shared/image-metadata'
-import { NWT_MAX_INLINE_IMAGE_BYTES, canRequestNwtDirectFile, canRetryNwtImage, isKnownNwtPeer, isNwtViewerId, nwtImageFailureText, type NwtImageFailure, type NwtContentPart, type NwtInlineImage, type NwtGroup, type NwtMessage, type NwtPeer, type NwtResult, type NwtView, type NwtEnableIssue } from '../../../shared/nwt'
+import { NWT_MAX_INLINE_IMAGE_BYTES, canRequestNwtDirectFile, canRetryNwtImage, canSendNwtFile, isKnownNwtPeer, isNwtViewerId, nwtImageFailureText, type NwtImageFailure, type NwtContentPart, type NwtInlineImage, type NwtGroup, type NwtMessage, type NwtPeer, type NwtResult, type NwtView, type NwtEnableIssue } from '../../../shared/nwt'
 import { consumeNudgeLimit } from '../../services/nudge-limit'
 import { activeLanInterfaces, type LanInterface } from './lan'
 import { validNwtTarget } from './nwt'
@@ -753,9 +753,16 @@ export class NativeSession {
     } catch { return 'file-unavailable' }
     finally { if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {}) }
   }
+  /** Files may be staged offline for any known native contact; the helper
+   *  queues them and replays on presence. Unlike canOffer (images), this does
+   *  not depend on the often-missing supportsFile capability bit. */
+  canOfferFile(target: unknown): boolean {
+    const p = this.contact(target)
+    return !!(this.running && canSendNwtFile(p))
+  }
   offerFile(target: unknown, path: string): Promise<NwtResult> {
     const peer = this.contact(target)
-    return this.running && isKnownNwtPeer(peer) && peer.supportsFile
+    return this.running && canSendNwtFile(peer)
       ? this.request('offer', { target: identityKey(peer.uid), path }) : Promise.resolve('file-unavailable')
   }
   /** Cancel a file waiting in the offline outbox (classic-style offline send). */

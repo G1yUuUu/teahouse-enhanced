@@ -10,6 +10,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, o
 import {
   NWT_MAX_INLINE_IMAGE_BYTES,
   canRequestNwtDirectFile,
+  canSendNwtFile,
   isNwtGroup,
   isKnownNwtPeer,
   nwtAvatarUrl,
@@ -150,8 +151,17 @@ const composerStatus = computed(() => {
   if (available.value && !canSendAttachments.value) return tr('此会话不支持部分附件，请移除后发送。')
   return group.value?.offlineMembers ? tr('部分群成员离线') : ''
 })
-const fileCap = computed(() => !!direct.value && (props.view.mode !== 'native' || direct.value.supportsFile === true))
-const imageCap = computed(() => fileCap.value || (props.view.mode === 'native' && !!group.value))
+const fileCap = computed(() => !!direct.value && (props.view.mode !== 'native' || canSendNwtFile(direct.value)))
+// A native Neiwangtong contact can be offered a file even while offline: the
+// helper stages it in the offline outbox and replays on presence. `available`
+// is deliberately left out here because it gates live chat and is false for
+// profile-miss offline contacts whose file transfer must still work.
+const fileReady = computed(() => fileCap.value && (props.view.mode !== 'native' || canSendNwtFile(direct.value)) &&
+  props.view.running && !direct.value?.nativeOnly && !busy.value && !attachmentsSending.value)
+// Images travel as inline chat messages (no offline outbox), so keep their
+// gate on the strict capability bit even though fileCap is now permissive.
+const imageCap = computed(() => (!!direct.value && (props.view.mode !== 'native' || direct.value.supportsFile === true)) ||
+  (props.view.mode === 'native' && !!group.value))
 const clipboardImageCap = computed(() => props.view.mode === 'native' && imageCap.value)
 const imageAction = computed(() => props.view.mode === 'native' ? '发送图片' : '发送图片附件')
 const { dragging, onDragOver, onDragLeave, onDrop } = useChatFileDrop(
@@ -654,7 +664,7 @@ function onKey(event: KeyboardEvent): void {
               @click="action(() => api.offerNwtFile(key, 'image'))">
               <PantryIcon name="image" />{{ tr(imageAction) }}
             </button>
-            <button v-if="fileCap" type="button" :disabled="!available" @click="action(() => api.offerNwtFile(key))">
+            <button v-if="fileCap" type="button" :disabled="!fileReady" @click="action(() => api.offerNwtFile(key))">
               <PantryIcon name="file" />{{ tr('发送文件') }}
             </button>
             <ChatCaptureButton :conv-id="nwtCaptureId(view.mode, key)" :settings="settings" />

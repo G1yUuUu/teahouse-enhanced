@@ -49,6 +49,20 @@ export function isNwtGroup(contact: NwtContact): contact is NwtGroup { return 'k
 export function isKnownNwtPeer(p: NwtContact | undefined): p is NwtPeer & { uid: string } {
   return !!p && !isNwtGroup(p) && p.client === 'nwt' && !!p.uid && !!p.ip && typeof p.supportsFile === 'boolean'
 }
+/**
+ * Whether a file may be offered to a native Neiwangtong contact.
+ *
+ * The helper stages offline offers in a persistent outbox and replays them on
+ * presence, so a reachable identity is enough even when the peer is currently
+ * offline. The `supportsFile` capability bit is often absent or false for
+ * profile-miss contacts (3045 / 2425-name-only); gating on it previously hid
+ * the button and rejected the offer. Native Neiwangtong peers all speak the
+ * file protocol, so an identity is sufficient and the runtime decides whether
+ * the transfer actually succeeds.
+ */
+export function canSendNwtFile(p: NwtContact | undefined): p is NwtPeer & { uid: string } {
+  return !!p && !isNwtGroup(p) && p.client === 'nwt' && !!p.uid && !!p.ip && !p.nativeOnly
+}
 const photoId = /^[a-f0-9]{32}$/
 export function nwtAvatarUrl(contact: NwtContact): string {
   if (isNwtGroup(contact) || contact.client !== 'nwt' || !contact.uid || !contact.avatarDigest ||

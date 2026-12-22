@@ -186,6 +186,43 @@ describe('内网通离线发送文件（上线补发）', () => {
   })
 })
 
+describe('内网通离线联系人的文件发送（profile-miss 门控）', () => {
+  const missedUid = 'd'.repeat(32)
+  const missed = {
+    uid: missedUid, ip: '192.0.2.9', name: '离线同事', group: '', client: 'nwt' as const,
+    online: false, seen: 1, presencePending: true,
+    // A 3045 / profile-miss contact whose 1000 profile decoded without a file
+    // bit: supportsFile is explicitly false, so it enters the contacts list
+    // but fileCap (supportsFile === true) used to hide the send button.
+    supportsFile: false
+  }
+  const history = {
+    list: () => [{ contact: missed }], contact: vi.fn(), findContact: vi.fn(),
+    add: vi.fn(), update: vi.fn(), savedFile: vi.fn(), setChatSetting: vi.fn(),
+    drop: vi.fn(), unreadTotal: 0, messages: vi.fn(), putMessages: vi.fn(), clearUnread: vi.fn()
+  } as unknown as NwtHistory
+
+  it('离线的未知能力联系人仍可发送文件（走 helper 离线队列），图片仍受严格限制', async () => {
+    const { session, event, commands } = await start(history)
+    const live = session.snapshot().peers.find(p => p.uid === uid)
+    const offline = session.snapshot().peers.find(p => p.uid === missedUid)
+    expect(offline).toMatchObject({ online: false, name: '离线同事', supportsFile: false })
+    // 文件：放宽后可发；helper 侧对离线目标入队（offline-queued）。
+    expect(session.canOfferFile('nwt:' + missedUid)).toBe(true)
+    const beforeOffer = commands.length
+    const offering = session.offerFile('nwt:' + missedUid, '/tmp/report.pdf')
+    const offerCmd = commands[beforeOffer] as { op: string; req: number }
+    expect(offerCmd).toMatchObject({ op: 'offer', target: 'nwt:' + missedUid, path: '/tmp/report.pdf' })
+    event({ event: 'reply', req: offerCmd.req, result: 'offline-queued' })
+    expect(await offering).toBe('offline-queued')
+    // 图片：仍走严格能力位，profile-miss 联系人不能内联发送。
+    expect(session.canOffer('nwt:' + missedUid)).toBe(false)
+    // 在线且 supportsFile=true 的联系人行为不变。
+    expect(live?.supportsFile).toBe(true)
+    expect(session.canOfferFile('nwt:' + uid)).toBe(true)
+  })
+})
+
 describe('内网通私聊文件直发', () => {
   const peer = { event: 'peer', uid, ip: '192.0.2.1', name: '张明', file: true, directFile: true }
   const key = 'native-file/out/' + uid + '/12'
