@@ -734,6 +734,7 @@ class NativeTest(unittest.TestCase):
                 ep.register(0, slot)
             self.assertEqual([c.args[1] for c in send.call_args_list], [1009, 1010])
             self.assertEqual(ep.offline.pending_uids(), set())
+            ep.files.close()  # release the staged stream before Windows removes the temp dir
 
     def test_replayed_offline_file_is_upgraded_to_active_send(self):
         """On replay the 1009 offer is followed by 1010 OP=2 (主动发送).
@@ -759,6 +760,7 @@ class NativeTest(unittest.TestCase):
             directed = [c.kwargs for c in emitted.call_args_list if c.args == ("fileDirect",)]
             self.assertEqual(len(directed), 1)
             self.assertTrue(files.tasks[directed[0]["key"]]["direct"])
+            files.close()  # release the staged stream before Windows removes the temp dir
 
         # Permission denied: keep the normal offer, no OP=2, task still live.
         with tempfile.TemporaryDirectory() as d:
@@ -772,6 +774,7 @@ class NativeTest(unittest.TestCase):
             self.assertEqual([s[1] for s in signals], [1009])
             self.assertFalse([c for c in emitted.call_args_list if c.args == ("fileDirect",)])
             self.assertEqual(len(files.tasks), 1)
+            files.close()  # release the staged stream before Windows removes the temp dir
 
     def test_replay_offline_wires_active_send_permission(self):
         """Endpoint.flush uses replay_offline, so a permitted peer gets OP=2."""
@@ -793,6 +796,7 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(ep.offline.flush(uid, ip, item["at"] + 1, ep.replay_offline), 1)
             self.assertEqual([c.args[1] for c in ep.send_slot.call_args_list], [1009, 1010])
             self.assertEqual(ep.offline.items, {})
+            ep.files.close()  # release the staged stream before Windows removes the temp dir
 
     def test_late_discovery_only_registers_matching_sessions(self):
         uid, ip = "b" * 32, "127.0.0.2"

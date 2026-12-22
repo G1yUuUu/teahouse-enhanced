@@ -6181,7 +6181,7 @@ index dc25d79..482145d 100644
      "afterPack": "scripts/pack-nwt-runtime.cjs"
    },
 diff --git a/scripts/test-nwt-native.py b/scripts/test-nwt-native.py
-index 283155d..f4c8993 100644
+index 283155d..6353fd1 100644
 --- a/scripts/test-nwt-native.py
 +++ b/scripts/test-nwt-native.py
 @@ -9,6 +9,10 @@ import json
@@ -6207,7 +6207,7 @@ index 283155d..f4c8993 100644
  
  # PNG exported by classic 3.4.3055 after pasting a 7x5 Windows CF_DIB/CF_DIBV5 test pattern.
  CLIPBOARD_PNG = base64.b64decode(
-@@ -237,6 +242,558 @@ class NativeTest(unittest.TestCase):
+@@ -237,6 +242,562 @@ class NativeTest(unittest.TestCase):
                      self.assertEqual([c.kwargs["name"] for c in event.call_args_list if c.args == ("peer",)],
                                       ["联系人"])
  
@@ -6703,6 +6703,7 @@ index 283155d..f4c8993 100644
 +                ep.register(0, slot)
 +            self.assertEqual([c.args[1] for c in send.call_args_list], [1009, 1010])
 +            self.assertEqual(ep.offline.pending_uids(), set())
++            ep.files.close()  # release the staged stream before Windows removes the temp dir
 +
 +    def test_replayed_offline_file_is_upgraded_to_active_send(self):
 +        """On replay the 1009 offer is followed by 1010 OP=2 (主动发送).
@@ -6728,6 +6729,7 @@ index 283155d..f4c8993 100644
 +            directed = [c.kwargs for c in emitted.call_args_list if c.args == ("fileDirect",)]
 +            self.assertEqual(len(directed), 1)
 +            self.assertTrue(files.tasks[directed[0]["key"]]["direct"])
++            files.close()  # release the staged stream before Windows removes the temp dir
 +
 +        # Permission denied: keep the normal offer, no OP=2, task still live.
 +        with tempfile.TemporaryDirectory() as d:
@@ -6741,6 +6743,7 @@ index 283155d..f4c8993 100644
 +            self.assertEqual([s[1] for s in signals], [1009])
 +            self.assertFalse([c for c in emitted.call_args_list if c.args == ("fileDirect",)])
 +            self.assertEqual(len(files.tasks), 1)
++            files.close()  # release the staged stream before Windows removes the temp dir
 +
 +    def test_replay_offline_wires_active_send_permission(self):
 +        """Endpoint.flush uses replay_offline, so a permitted peer gets OP=2."""
@@ -6762,11 +6765,12 @@ index 283155d..f4c8993 100644
 +            self.assertEqual(ep.offline.flush(uid, ip, item["at"] + 1, ep.replay_offline), 1)
 +            self.assertEqual([c.args[1] for c in ep.send_slot.call_args_list], [1009, 1010])
 +            self.assertEqual(ep.offline.items, {})
++            ep.files.close()  # release the staged stream before Windows removes the temp dir
 +
      def test_late_discovery_only_registers_matching_sessions(self):
          uid, ip = "b" * 32, "127.0.0.2"
          ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
-@@ -671,6 +1228,42 @@ class NativeTest(unittest.TestCase):
+@@ -671,6 +1232,42 @@ class NativeTest(unittest.TestCase):
              self.assertEqual(ep.command(dict(op="cancel", key=key)), "ok")
              self.assertEqual(ep.command(request), "file-unavailable")
  
@@ -6809,7 +6813,7 @@ index 283155d..f4c8993 100644
      def test_late_ready_does_not_restore_revoked_direct_permission(self):
          uid, ip = "a" * 32, "127.0.0.2"
          conf = dict(uid="b" * 32, nick="发送方", bind="127.0.0.1", targets=[ip], discoveryPort=0, enetPort=0)
-@@ -1193,6 +1786,34 @@ class NativeTest(unittest.TestCase):
+@@ -1193,6 +1790,34 @@ class NativeTest(unittest.TestCase):
          )
          self.assertIsNone(parse_doc(1004, b"<!DOCTYPE x><X_SEND_MSG/>"))
  
