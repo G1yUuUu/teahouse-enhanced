@@ -80,13 +80,17 @@ class OfflineOutbox:
                 if not isinstance(item, dict):
                     continue
                 key, uid, name, size = item.get("key"), item.get("uid"), item.get("name"), item.get("size")
-                path, added = item.get("path"), item.get("at")
+                path, added, ip = item.get("path"), item.get("at"), item.get("ip")
                 if not (self._valid_key(key) and isinstance(uid, str) and len(uid) == 32
                         and isinstance(name, str) and name and isinstance(size, int) and 0 <= size <= OFFLINE_MAX_BYTES
                         and isinstance(added, (int, float)) and now - added < OFFLINE_TTL
                         and isinstance(path, str) and os.path.isfile(path)):
                     continue
-                self.items[key] = dict(key=key, uid=uid, name=name, size=size, path=path, at=added)
+                entry = dict(key=key, uid=uid, name=name, size=size, path=path, at=added)
+                # Older queues predate the ip field; keep them replayable by uid.
+                if isinstance(ip, str) and ip:
+                    entry["ip"] = ip
+                self.items[key] = entry
             self._compact()
 
     def save(self):
@@ -115,8 +119,12 @@ class OfflineOutbox:
             except OSError:
                 pass
 
-    def enqueue(self, uid, name, path):
-        """Copy ``path`` into the outbox. Return the queue key, or an error string."""
+    def enqueue(self, uid, name, path, ip=None):
+        """Copy ``path`` into the outbox. Return the queue key, or an error string.
+
+        ``ip`` is stored alongside ``uid`` so a peer whose node id changes after
+        a client reinstall can still be matched by its stable address on replay.
+        """
         if not self.root:
             return "directory-unsupported"
         try:
@@ -143,7 +151,10 @@ class OfflineOutbox:
                 except OSError:
                     pass
                 return "file-unavailable"
-            self.items[key] = dict(key=key, uid=uid, name=name, size=st.st_size, path=dest, at=time.time())
+            entry = dict(key=key, uid=uid, name=name, size=st.st_size, path=dest, at=time.time())
+            if isinstance(ip, str) and ip:
+                entry["ip"] = ip
+            self.items[key] = entry
             self.save()
             self.emit("fileQueued", key=key, uid=uid, name=name, size=st.st_size)
             return "offline-queued"
@@ -166,8 +177,11 @@ class OfflineOutbox:
     def flush(self, uid, ip, now, replay):
         """Offer queued files for a peer via ``replay(uid, ip, path, name)``.
 
-        A replay returning "ok" is removed from the queue; any other result
-        leaves it for a later tick. Returns the number of items handed off.
+        An item matches when either its stored uid equals ``uid`` or, when the
+        client's node id changed after a reinstall/restart, its stored address
+        equals ``ip``. ``replay`` always receives the *current* uid/ip so the
+        offer is sent on the live session, never on a stale identity. A replay
+        returning "ok" removes the item; any other result leaves it to retry.
         """
         if not self.items or now < self.next_try:
             return 0
@@ -175,8 +189,12 @@ class OfflineOutbox:
         sent = 0
         with self.lock:
             for item in list(self.items.values()):
-                if item["uid"] != uid:
+                same_uid = item["uid"] == uid
+                same_ip = bool(ip) and item.get("ip") == ip
+                if not (same_uid or same_ip):
                     continue
+                # Replay on the live identity, which may differ from the uid the
+                # file was queued under when the peer returned with a new id.
                 if replay(uid, ip, item["path"], item["name"], item["key"]) == "ok":
                     self.items.pop(item["key"], None)
                     sent += 1

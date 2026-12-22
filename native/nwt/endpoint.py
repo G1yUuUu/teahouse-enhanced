@@ -974,6 +974,16 @@ class Endpoint:
                 ip = self.checks.addresses.get(uid) or self.present.get(uid)
                 if uid in self.by_uid and ip:
                     outbox.flush(uid, ip, now, self.replay_offline)
+                elif ip and self.allowed(ip):
+                    # A queued file is a pending send just like a chat message.
+                    # Without this, a peer that returns is only seen via UDP
+                    # 9011 ("present"): dial_contacts skips known contacts that
+                    # are not in `wanted`, so no ENet session is ever opened and
+                    # by_uid never gains this uid -- the queued file then sits
+                    # in the outbox forever. Keep the contact prioritized while
+                    # files are waiting so the handshake (and register's flush)
+                    # actually runs once the peer answers discovery again.
+                    self.prioritize(uid, now)
         self.images.tick()
 
     def prioritize(self, uid, now):
@@ -1210,7 +1220,13 @@ class Endpoint:
                 if valid_id(uid) and isinstance(m.get("path"), str):
                     outbox = getattr(self, "offline", None)
                     if outbox is not None:
-                        return outbox.enqueue(uid, os.path.basename(m["path"]), m["path"])
+                        # Remember the last known address so a peer that comes
+                        # back with a new node id can still be matched on replay.
+                        checks = getattr(self, "checks", None)
+                        present = getattr(self, "present", None)
+                        ip = (checks.addresses.get(uid) if checks is not None else None) or (
+                            present.get(uid) if present is not None else None)
+                        return outbox.enqueue(uid, os.path.basename(m["path"]), m["path"], ip=ip)
             return "peer-unreachable" if target.startswith("nwt:") else "disabled"
         # A 3045 peer can register via card+READY+name while its 1000 profile
         # never decodes, so the slot has no explicit filePort/nudge/groupChat

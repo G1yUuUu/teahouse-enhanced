@@ -684,6 +684,57 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(result, "offline-queued")
             self.assertEqual(ep.offline.pending_uids(), {peer_uid})
 
+    def test_tick_prioritizes_queued_offline_file_so_returning_peer_connects(self):
+        """A queued file must keep the contact wanted so a present-only peer
+        (UDP 9011 discovery, no ENet session yet) is actually dialed. Without
+        this, dial_contacts skips known contacts, by_uid never gains the uid,
+        and the file stays 'queued' forever even though the peer looks online.
+        """
+        uid, ip = "b" * 32, "127.0.0.2"
+        with tempfile.TemporaryDirectory() as d, patch("endpoint.emit"):
+            src = Path(d) / "report.txt"
+            src.write_bytes(b"payload")
+            ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                               discoveryPort=0, enetPort=0, targets=[ip],
+                               offlineOutboxDir=str(Path(d) / "outbox")))
+            self.addCleanup(ep.close)
+            self.assertEqual(ep.command(dict(op="offer", target="nwt:" + uid, path=str(src))), "offline-queued")
+            # Peer is present via discovery but has no ENet slot. A real dial
+            # would be driven by prioritize(); assert the tick requests it.
+            ep.checks.addresses[uid] = ip
+            ep.present[uid] = ip
+            with patch.object(ep, "prioritize", wraps=ep.prioritize) as pri:
+                ep.tick()
+            pri.assert_any_call(uid, unittest.mock.ANY)
+            self.assertIn(uid, ep.wanted)
+
+    def test_flush_matches_queued_file_by_ip_when_peer_uid_changes(self):
+        """A classic client that reinstalls comes back with a new node id.
+        The queued file was stored under the old uid; matching on the stable
+        address lets register() replay it on the live session (new uid).
+        """
+        old_uid, new_uid, ip = "b" * 32, "c" * 32, "127.0.0.2"
+        with tempfile.TemporaryDirectory() as d, patch("endpoint.emit"):
+            src = Path(d) / "report.txt"
+            src.write_bytes(b"payload")
+            ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                               discoveryPort=0, enetPort=0, targets=[ip],
+                               offlineOutboxDir=str(Path(d) / "outbox")))
+            self.addCleanup(ep.close)
+            ep.checks.addresses[old_uid] = ip
+            self.assertEqual(ep.command(dict(op="offer", target="nwt:" + old_uid, path=str(src))), "offline-queued")
+            self.assertEqual(next(iter(ep.offline.items.values())).get("ip"), ip)
+            # Peer returns with a brand-new uid on the same address.
+            with patch.object(ep, "send_slot", return_value=True) as send:
+                slot = dict(ip=ip, port=9012, name="联系人", ready=new_uid, card=new_uid,
+                            uid="", filePort=0, directFile=False, profile_caps_seen=False,
+                            groupChat=False, nudge=False, at=time.monotonic())
+                ep.slots[0] = slot
+                ep.announced[ip] = (new_uid, time.monotonic(), 9012)
+                ep.register(0, slot)
+            self.assertEqual([c.args[1] for c in send.call_args_list], [1009, 1010])
+            self.assertEqual(ep.offline.pending_uids(), set())
+
     def test_replayed_offline_file_is_upgraded_to_active_send(self):
         """On replay the 1009 offer is followed by 1010 OP=2 (主动发送).
 

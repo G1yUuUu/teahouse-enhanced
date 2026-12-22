@@ -808,6 +808,8 @@ const english: Record<string, string> = {
   "完成": "Done",
   "已拒收": "Declined",
   "已取消": "Canceled",
+  "取消排队": "Cancel queued send",
+  "对方上线后自动发送": "Sends automatically when the contact comes online",
   "失败": "Failed",
   "发送已到期": "Send offer expired",
   "文件已过期": "File expired",
