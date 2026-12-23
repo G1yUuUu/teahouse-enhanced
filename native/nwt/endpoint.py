@@ -109,6 +109,7 @@ class Endpoint:
         self.present = {}  # UID -> IP, confirmed in this process
         self.unchecked = set()
         self.wanted = {}  # UID -> deadline for an on-demand chat connection
+        self.opened = {}  # UID -> last time its conversation was opened; kept dialing until connected
         self.waiting = []
         self.last_manual_refresh = -10
         self.configure(conf)
@@ -582,7 +583,19 @@ class Endpoint:
             return
         announced = self.announced.get(s["ip"])
         if announced and announced[0] != uid:
-            return
+            # A Classic client that restarted can finish its ENet READY with a
+            # new node id before its UDP 9011 card refresh arrives. Adopt READY
+            # as the identity anchor for this IP, just as discover() does when
+            # a new card supersedes an old one; otherwise this slot stays
+            # unnamed and every 1004 message from the peer is dropped.
+            old = announced[0]
+            for other, peer in list(self.slots.items()):
+                if peer.get("uid") == old and peer["ip"] == s["ip"]:
+                    self.net.drop(other)
+                    self.forget(other)
+            self.drop_presence(old, s["ip"])
+            self.announced[s["ip"]] = (uid, time.monotonic(), announced[2])
+            active = self.slot_for(uid)
         s["uid"] = uid
         # A second READY can arrive after the first connection has seen a revocation.
         # Conflicting profiles never turn on direct sending by themselves.
@@ -796,7 +809,19 @@ class Endpoint:
         if enabled is not None:
             self.set_direct_permission(s, enabled)
         if not s.get("uid"):
-            return
+            # A 3045 peer can deliver a 1004 on a session whose 1018 READY was
+            # missing or whose 1000 profile never decoded. Try to anchor the
+            # session from discovery (and the 2425 name fallback) before
+            # dropping the message.
+            if cmd in (1004, 3011) and getattr(self, "compat_legacy", False):
+                announced = self.announced.get(s["ip"])
+                if announced and valid_id(announced[0]) and not s.get("name"):
+                    s["name"] = self.ipmsg_names.get(announced[0]) or s["ip"]
+                self.register(slot, s)
+            if getattr(self, "diagnostics", False) and not s.get("uid"):
+                emit("handshake", ip=s["ip"], stage="message-no-session", slot=slot)
+            if not s.get("uid"):
+                return
         uid, ip = s["uid"], s["ip"]
         if cmd == 1017:
             # X_QUIT is for the client. Either of its two ENet directions can carry it.
@@ -929,6 +954,17 @@ class Endpoint:
             elif kind == 3 and slot in self.slots:
                 s = self.slots[slot]
                 self.on_data(slot, s, payload)
+        # A UDP 9011 "present" event only proves reachability; it does not open
+        # an ENet session. Keep every conversation the user has opened dialing
+        # until register() succeeds, otherwise the UI shows "online" while file
+        # offers queue as offline and inbound 1004 messages are dropped.
+        opened = getattr(self, "opened", None)
+        if opened:
+            for uid, ts in list(opened.items()):
+                if now - ts > 600:
+                    opened.pop(uid, None)
+                elif uid not in self.by_uid and uid in self.present:
+                    self.prioritize(uid, now)
         if now >= self.next_dial and (self.awaiting_profiles or self.wanted or self.pending_dials):
             self.dial_contacts(now)
         for item in self.waiting[:]:
@@ -1045,7 +1081,10 @@ class Endpoint:
             self.restore_contacts(m["contacts"])
             return "ok"
         if op == "openPeer":
-            self.prioritize(m.get("uid"), time.monotonic())
+            uid = m.get("uid")
+            if valid_id(uid):
+                self.opened[uid] = time.monotonic()
+            self.prioritize(uid, time.monotonic())
             return "ok"
         if op == "refreshPresence":
             now = time.monotonic()

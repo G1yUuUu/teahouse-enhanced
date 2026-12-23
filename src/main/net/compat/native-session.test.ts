@@ -125,6 +125,13 @@ describe('native presence', () => {
     event({ ...discovered, ip: '192.0.2.31' })
     expect(peer()).toMatchObject({ name: '张明', ip: '192.0.2.31', online: false, profilePending: true })
   })
+  it('does not drop a 1004 message arriving before the peer event', async () => {
+    const { session, event } = await start()
+    const other = 'c'.repeat(32)
+    event({ event: 'message', uid: other, ip: '192.0.2.44', num: '9001', stamp: 'abc', text: '先到的消息' })
+    expect(session.snapshot().messages.some(m => m.text === '先到的消息' && m.senderUid === other)).toBe(true)
+    expect(session.snapshot().peers.find(p => p.uid === other)).toMatchObject({ ip: '192.0.2.44', online: true })
+  })
 })
 
 describe('native received files', () => {

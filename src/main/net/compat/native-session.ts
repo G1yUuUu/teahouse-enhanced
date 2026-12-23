@@ -620,6 +620,17 @@ export class NativeSession {
       this.peerVersions.set(uid, ++this.peersRevision)
       return
     }
+    if (!p && e.event === 'message' && validNwtTarget(e.ip)) {
+      // A 3045 peer can deliver 1004 before its discovery/peer event reached
+      // the renderer. Materialize a placeholder so the message is shown rather
+      // than silently dropped; the following `peer` event fills in the profile.
+      const known = this.opts.history?.()?.findContact(identityKey(uid))
+      p = known && 'uid' in known && known.uid === uid
+        ? { ...known, online: true }
+        : { uid, ip: e.ip, name: e.ip, client: 'nwt', group: '', online: true, seen: at }
+      this.peers.set(uid, p)
+      this.peerVersions.set(uid, ++this.peersRevision)
+    }
     if (!p) return
     if (e.event === 'offline') { p.online = false; p.profilePending = false; p.presencePending = false; p.chatConnected = false; this.avatars.offline(uid); this.peerVersions.set(uid, ++this.peersRevision); return }
     if (e.event === 'image' && id(e.key)) { this.imageResult(uid, e.key, e); return }

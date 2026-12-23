@@ -736,6 +736,75 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(ep.offline.pending_uids(), set())
             ep.files.close()  # release the staged stream before Windows removes the temp dir
 
+    def test_opened_present_contact_keeps_dialing_until_enet_session(self):
+        """A contact that looks online via UDP 9011 only must still be dialed
+        while its conversation is open; otherwise file offers queue as offline
+        and inbound 1004 messages are never delivered.
+        """
+        uid, ip = "b" * 32, "127.0.0.2"
+        with patch("endpoint.emit"):
+            ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                               discoveryPort=0, enetPort=0, targets=[ip]))
+            self.addCleanup(ep.close)
+            ep.checks.addresses[uid] = ip
+            ep.present[uid] = ip
+            ep.announced[ip] = (uid, time.monotonic(), 9012)
+            ep.command(dict(op="openPeer", uid=uid))
+            with patch.object(ep, "beacon"), patch.object(ep.net, "connect", return_value=-1) as dial:
+                for _ in range(4):
+                    ep.tick()
+            self.assertIn(uid, ep.wanted)
+            self.assertIn(ip, [c.args[0] for c in dial.call_args_list])
+
+    def test_register_adopts_new_ready_uid_on_same_ip(self):
+        """A 3045 client restarting with a new node id can finish ENet READY
+        before UDP 9011 discovery refreshes; adopt READY instead of rejecting
+        the session and dropping every message from it.
+        """
+        old_uid, new_uid, ip = "b" * 32, "c" * 32, "127.0.0.2"
+        with patch("endpoint.emit") as emitted:
+            ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                               discoveryPort=0, enetPort=0, targets=[ip]))
+            self.addCleanup(ep.close)
+            ep.checks.addresses[old_uid] = ip
+            ep.present[old_uid] = ip
+            ep.announced[ip] = (old_uid, time.monotonic(), 9012)
+            slot = dict(ip=ip, port=9012, name="联系人", card=new_uid, ready=new_uid,
+                        filePort=0, directFile=False, profile_caps_seen=False,
+                        groupChat=False, nudge=False, at=time.monotonic())
+            ep.slots[0] = slot
+            ep.register(0, slot)
+            self.assertEqual(ep.by_uid.get(new_uid), 0)
+            self.assertEqual(ep.announced[ip][0], new_uid)
+            emitted.assert_any_call("offline", uid=old_uid)
+            peers = [c for c in emitted.call_args_list if c.args == ("peer",)]
+            self.assertEqual(len(peers), 1)
+            self.assertEqual(peers[0].kwargs["uid"], new_uid)
+
+    def test_unregistered_slot_receives_1004_with_compat_legacy(self):
+        """When a 3045 peer sends 1004 before READY/profile completes, anchor
+        the slot from discovery + 2425 name instead of dropping the message.
+        """
+        uid, ip = "b" * 32, "127.0.0.2"
+        with patch("endpoint.emit") as emitted:
+            ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
+                               discoveryPort=0, enetPort=0, targets=[ip],
+                               compatLegacy=True))
+            self.addCleanup(ep.close)
+            ep.announced[ip] = (uid, time.monotonic(), 9012)
+            ep.ipmsg_names[uid] = "联系人"
+            slot = dict(ip=ip, port=9012, name="", card=uid, filePort=0,
+                        directFile=False, profile_caps_seen=False,
+                        groupChat=False, nudge=False, at=time.monotonic())
+            ep.slots[0] = slot
+            with patch.object(ep, "send_slot", return_value=True):
+                ep.on_data(0, slot, encode_payload(1004, text_doc("测试消息", "123")))
+            self.assertEqual(ep.by_uid.get(uid), 0)
+            messages = [c for c in emitted.call_args_list if c.args == ("message",)]
+            self.assertEqual(len(messages), 1)
+            self.assertEqual(messages[0].kwargs["text"], "测试消息")
+            self.assertEqual(messages[0].kwargs["uid"], uid)
+
     def test_replayed_offline_file_is_upgraded_to_active_send(self):
         """On replay the 1009 offer is followed by 1010 OP=2 (主动发送).
 
