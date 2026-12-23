@@ -5214,7 +5214,7 @@ index 0000000..6a383a6
 +- 主窗口提交提问、拟稿、回顾和整理时携带设置版本。设置已变化时，主进程拒绝过期请求。窗口异常退出时取消该窗口的请求。简报核对期间删除旧待办所在的聊天，也会使该次核对失效。
 +- 流式服务明确返回密钥、限流或模型错误时，沿用对应提示。Claude 内容块缺少开头或重复开始时提示回答不完整。保留手动重试，不自动重发原问题。
 diff --git a/native/nwt/endpoint.py b/native/nwt/endpoint.py
-index 81795b6..999efd7 100644
+index 81795b6..7caa17f 100644
 --- a/native/nwt/endpoint.py
 +++ b/native/nwt/endpoint.py
 @@ -20,8 +20,9 @@ from itertools import chain
@@ -5264,7 +5264,15 @@ index 81795b6..999efd7 100644
          self.instance = uuid.uuid4().hex[:16]
          self.corp = hashlib.sha256(("teahouse-nwt-corp/" + self.uid).encode()).hexdigest()[:32]
          self.local_port, self.net_port = conf.get("discoveryPort", 9011), conf.get("enetPort", 9012)
-@@ -121,8 +144,30 @@ class Endpoint:
+@@ -86,6 +109,7 @@ class Endpoint:
+         self.present = {}  # UID -> IP, confirmed in this process
+         self.unchecked = set()
+         self.wanted = {}  # UID -> deadline for an on-demand chat connection
++        self.opened = {}  # UID -> last time its conversation was opened; kept dialing until connected
+         self.waiting = []
+         self.last_manual_refresh = -10
+         self.configure(conf)
+@@ -121,8 +145,30 @@ class Endpoint:
              self.files = Files(bind, emit, self.send_to)
              startup.callback(self.files.close)
              self.files.direct_dir = configured_directory(conf)
@@ -5295,7 +5303,7 @@ index 81795b6..999efd7 100644
          self.next_announce = 0
          self.cold_retries = 2
          self.next_heartbeat = 0
-@@ -298,6 +343,85 @@ class Endpoint:
+@@ -298,6 +344,85 @@ class Endpoint:
                  if peer["ip"] in announced_ips and not peer.get("uid"):
                      self.register(slot, peer)
  
@@ -5381,7 +5389,7 @@ index 81795b6..999efd7 100644
      def dial_contacts(self, now):
          # A scan reply can be the only beacon from a routed peer. Retry locally
          # until it expires, pacing handshakes so chat and inbound connections progress.
-@@ -385,6 +509,46 @@ class Endpoint:
+@@ -385,6 +510,46 @@ class Endpoint:
          self.images.forget(uid)
          emit("offline", uid=uid)
  
@@ -5428,7 +5436,7 @@ index 81795b6..999efd7 100644
      def register(self, slot, s):
          announced = self.announced.get(s["ip"])
          # The classic client can omit its type-4 card on the surviving direction
-@@ -392,7 +556,27 @@ class Endpoint:
+@@ -392,13 +557,45 @@ class Endpoint:
          card = s.get("card") or (announced[0] if announced and s["port"] == announced[2] else None)
          uid = s.get("ready")
          if not uid or uid != card or not s.get("name") or s.get("uid") == uid:
@@ -5457,7 +5465,26 @@ index 81795b6..999efd7 100644
          active = self.slot_for(uid)
          if active is not None and self.slots[active]["ip"] != s["ip"]:
              return
-@@ -413,20 +597,42 @@ class Endpoint:
+         announced = self.announced.get(s["ip"])
+         if announced and announced[0] != uid:
+-            return
++            # A Classic client that restarted can finish its ENet READY with a
++            # new node id before its UDP 9011 card refresh arrives. Adopt READY
++            # as the identity anchor for this IP, just as discover() does when
++            # a new card supersedes an old one; otherwise this slot stays
++            # unnamed and every 1004 message from the peer is dropped.
++            old = announced[0]
++            for other, peer in list(self.slots.items()):
++                if peer.get("uid") == old and peer["ip"] == s["ip"]:
++                    self.net.drop(other)
++                    self.forget(other)
++            self.drop_presence(old, s["ip"])
++            self.announced[s["ip"]] = (uid, time.monotonic(), announced[2])
++            active = self.slot_for(uid)
+         s["uid"] = uid
+         # A second READY can arrive after the first connection has seen a revocation.
+         # Conflicting profiles never turn on direct sending by themselves.
+@@ -413,20 +610,42 @@ class Endpoint:
          self.awaiting_profiles.discard(uid)
          self.retry_at.pop(s["ip"], None)
          self.publish_peer(s)
@@ -5504,7 +5531,7 @@ index 81795b6..999efd7 100644
              avatar=s["avatar"][1] if s.get("avatar") else None,
          )
  
-@@ -445,8 +651,24 @@ class Endpoint:
+@@ -445,8 +664,24 @@ class Endpoint:
  
      def can_request_direct(self, uid, ip):
          peer = self.slots.get(self.slot_for(uid))
@@ -5531,7 +5558,7 @@ index 81795b6..999efd7 100644
  
      def remember(self, key):
          if key in self.seen:
-@@ -506,18 +728,32 @@ class Endpoint:
+@@ -506,18 +741,32 @@ class Endpoint:
          decoded = decode_payload(payload)
          root = parse_doc(cmd, decoded[1]) if decoded else None
          if root is None:
@@ -5568,7 +5595,7 @@ index 81795b6..999efd7 100644
                  avatar=user_face(root.find("INFO/USER_FACE")),
                  filePort=(
                      port
-@@ -529,6 +765,21 @@ class Endpoint:
+@@ -529,6 +778,21 @@ class Endpoint:
                  groupChat=root.findtext("FEATURE/QGROUP_MSG", "") not in ("", "0"),
              )
              self.set_direct_permission(s, active_send(root) is True)
@@ -5590,7 +5617,28 @@ index 81795b6..999efd7 100644
              if s.get("uid"):
                  self.publish_peer(s)
              self.register(slot, s)
-@@ -648,6 +899,7 @@ class Endpoint:
+@@ -545,7 +809,19 @@ class Endpoint:
+         if enabled is not None:
+             self.set_direct_permission(s, enabled)
+         if not s.get("uid"):
+-            return
++            # A 3045 peer can deliver a 1004 on a session whose 1018 READY was
++            # missing or whose 1000 profile never decoded. Try to anchor the
++            # session from discovery (and the 2425 name fallback) before
++            # dropping the message.
++            if cmd in (1004, 3011) and getattr(self, "compat_legacy", False):
++                announced = self.announced.get(s["ip"])
++                if announced and valid_id(announced[0]) and not s.get("name"):
++                    s["name"] = self.ipmsg_names.get(announced[0]) or s["ip"]
++                self.register(slot, s)
++            if getattr(self, "diagnostics", False) and not s.get("uid"):
++                emit("handshake", ip=s["ip"], stage="message-no-session", slot=slot)
++            if not s.get("uid"):
++                return
+         uid, ip = s["uid"], s["ip"]
+         if cmd == 1017:
+             # X_QUIT is for the client. Either of its two ENet directions can carry it.
+@@ -648,6 +924,7 @@ class Endpoint:
          if now >= self.next_announce:
              self.announce()
          self.discover()
@@ -5598,7 +5646,25 @@ index 81795b6..999efd7 100644
          self.checks.schedule(now, self.targets, self.by_uid)
          self.checks.send_due(now, self.should_probe, self.beacon)
          for kind, slot, ip, port, payload in self.net.events():
-@@ -712,6 +964,26 @@ class Endpoint:
+@@ -677,6 +954,17 @@ class Endpoint:
+             elif kind == 3 and slot in self.slots:
+                 s = self.slots[slot]
+                 self.on_data(slot, s, payload)
++        # A UDP 9011 "present" event only proves reachability; it does not open
++        # an ENet session. Keep every conversation the user has opened dialing
++        # until register() succeeds, otherwise the UI shows "online" while file
++        # offers queue as offline and inbound 1004 messages are dropped.
++        opened = getattr(self, "opened", None)
++        if opened:
++            for uid, ts in list(opened.items()):
++                if now - ts > 600:
++                    opened.pop(uid, None)
++                elif uid not in self.by_uid and uid in self.present:
++                    self.prioritize(uid, now)
+         if now >= self.next_dial and (self.awaiting_profiles or self.wanted or self.pending_dials):
+             self.dial_contacts(now)
+         for item in self.waiting[:]:
+@@ -712,6 +1000,26 @@ class Endpoint:
              self.feedback_at = {k: t for k, t in self.feedback_at.items() if now - t < 30}
              self.next_heartbeat = now + 5
          self.files.tick()
@@ -5625,7 +5691,7 @@ index 81795b6..999efd7 100644
          self.images.tick()
  
      def prioritize(self, uid, now):
-@@ -748,7 +1020,13 @@ class Endpoint:
+@@ -748,7 +1056,13 @@ class Endpoint:
      def submit(self, m):
          now = time.monotonic()
          needed = {u for u in self.recipients(m) if u != self.uid and self.prioritize(u, now)}
@@ -5640,7 +5706,19 @@ index 81795b6..999efd7 100644
              self.waiting.append((now + CHAT_CONNECT_TIMEOUT, needed, m))
          else:
              self.reply(m)
-@@ -861,7 +1139,16 @@ class Endpoint:
+@@ -767,7 +1081,10 @@ class Endpoint:
+             self.restore_contacts(m["contacts"])
+             return "ok"
+         if op == "openPeer":
+-            self.prioritize(m.get("uid"), time.monotonic())
++            uid = m.get("uid")
++            if valid_id(uid):
++                self.opened[uid] = time.monotonic()
++            self.prioritize(uid, time.monotonic())
+             return "ok"
+         if op == "refreshPresence":
+             now = time.monotonic()
+@@ -861,7 +1178,16 @@ class Endpoint:
                  if not valid_id(uid):
                      return "group-unavailable"
                  slot = self.slot_for(uid)
@@ -5658,7 +5736,7 @@ index 81795b6..999efd7 100644
                      return "group-unavailable"
              return self.groups.create(m.get("name"), invitees, self.nick, m.get("gid"))
          if op == "answerDirectFile":
-@@ -870,6 +1157,10 @@ class Endpoint:
+@@ -870,6 +1196,10 @@ class Endpoint:
              return self.files.request_direct(m.get("key"), self.can_request_direct)
          if op in ("save", "saveNew", "cancel", "decline"):
              return self.files.action(m.get("key"), op, m.get("path"))
@@ -5669,7 +5747,7 @@ index 81795b6..999efd7 100644
          target = m.get("target", "")
          if op in ("text", "sendImage"):
              text = m.get("text", "")
-@@ -920,12 +1211,36 @@ class Endpoint:
+@@ -920,12 +1250,36 @@ class Endpoint:
              return "partial-group" if delivered else "network"
          s = self.resolve(target)
          if not s:
@@ -5709,7 +5787,7 @@ index 81795b6..999efd7 100644
              return (
                  "ok"
                  if self.send_to(s["uid"], 1007, doc("X_SEND_FLASH_SCREEN", fields(TYPE=1)))
-@@ -943,6 +1258,12 @@ class Endpoint:
+@@ -943,6 +1297,12 @@ class Endpoint:
          self.discovery.close()
          if self.broadcast_listener is not None:
              self.broadcast_listener.close()
@@ -5722,7 +5800,7 @@ index 81795b6..999efd7 100644
  
  
  def secrets_number():
-@@ -987,6 +1308,12 @@ def run():
+@@ -987,6 +1347,12 @@ def run():
                  return
              endpoint.restore_contacts(batch["contacts"])
          emit("ready")
@@ -6181,7 +6259,7 @@ index dc25d79..482145d 100644
      "afterPack": "scripts/pack-nwt-runtime.cjs"
    },
 diff --git a/scripts/test-nwt-native.py b/scripts/test-nwt-native.py
-index 283155d..6353fd1 100644
+index 283155d..0133063 100644
 --- a/scripts/test-nwt-native.py
 +++ b/scripts/test-nwt-native.py
 @@ -9,6 +9,10 @@ import json
@@ -6207,7 +6285,7 @@ index 283155d..6353fd1 100644
  
  # PNG exported by classic 3.4.3055 after pasting a 7x5 Windows CF_DIB/CF_DIBV5 test pattern.
  CLIPBOARD_PNG = base64.b64decode(
-@@ -237,6 +242,562 @@ class NativeTest(unittest.TestCase):
+@@ -237,6 +242,631 @@ class NativeTest(unittest.TestCase):
                      self.assertEqual([c.kwargs["name"] for c in event.call_args_list if c.args == ("peer",)],
                                       ["联系人"])
  
@@ -6705,6 +6783,75 @@ index 283155d..6353fd1 100644
 +            self.assertEqual(ep.offline.pending_uids(), set())
 +            ep.files.close()  # release the staged stream before Windows removes the temp dir
 +
++    def test_opened_present_contact_keeps_dialing_until_enet_session(self):
++        """A contact that looks online via UDP 9011 only must still be dialed
++        while its conversation is open; otherwise file offers queue as offline
++        and inbound 1004 messages are never delivered.
++        """
++        uid, ip = "b" * 32, "127.0.0.2"
++        with patch("endpoint.emit"):
++            ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
++                               discoveryPort=0, enetPort=0, targets=[ip]))
++            self.addCleanup(ep.close)
++            ep.checks.addresses[uid] = ip
++            ep.present[uid] = ip
++            ep.announced[ip] = (uid, time.monotonic(), 9012)
++            ep.command(dict(op="openPeer", uid=uid))
++            with patch.object(ep, "beacon"), patch.object(ep.net, "connect", return_value=-1) as dial:
++                for _ in range(4):
++                    ep.tick()
++            self.assertIn(uid, ep.wanted)
++            self.assertIn(ip, [c.args[0] for c in dial.call_args_list])
++
++    def test_register_adopts_new_ready_uid_on_same_ip(self):
++        """A 3045 client restarting with a new node id can finish ENet READY
++        before UDP 9011 discovery refreshes; adopt READY instead of rejecting
++        the session and dropping every message from it.
++        """
++        old_uid, new_uid, ip = "b" * 32, "c" * 32, "127.0.0.2"
++        with patch("endpoint.emit") as emitted:
++            ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
++                               discoveryPort=0, enetPort=0, targets=[ip]))
++            self.addCleanup(ep.close)
++            ep.checks.addresses[old_uid] = ip
++            ep.present[old_uid] = ip
++            ep.announced[ip] = (old_uid, time.monotonic(), 9012)
++            slot = dict(ip=ip, port=9012, name="联系人", card=new_uid, ready=new_uid,
++                        filePort=0, directFile=False, profile_caps_seen=False,
++                        groupChat=False, nudge=False, at=time.monotonic())
++            ep.slots[0] = slot
++            ep.register(0, slot)
++            self.assertEqual(ep.by_uid.get(new_uid), 0)
++            self.assertEqual(ep.announced[ip][0], new_uid)
++            emitted.assert_any_call("offline", uid=old_uid)
++            peers = [c for c in emitted.call_args_list if c.args == ("peer",)]
++            self.assertEqual(len(peers), 1)
++            self.assertEqual(peers[0].kwargs["uid"], new_uid)
++
++    def test_unregistered_slot_receives_1004_with_compat_legacy(self):
++        """When a 3045 peer sends 1004 before READY/profile completes, anchor
++        the slot from discovery + 2425 name instead of dropping the message.
++        """
++        uid, ip = "b" * 32, "127.0.0.2"
++        with patch("endpoint.emit") as emitted:
++            ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
++                               discoveryPort=0, enetPort=0, targets=[ip],
++                               compatLegacy=True))
++            self.addCleanup(ep.close)
++            ep.announced[ip] = (uid, time.monotonic(), 9012)
++            ep.ipmsg_names[uid] = "联系人"
++            slot = dict(ip=ip, port=9012, name="", card=uid, filePort=0,
++                        directFile=False, profile_caps_seen=False,
++                        groupChat=False, nudge=False, at=time.monotonic())
++            ep.slots[0] = slot
++            with patch.object(ep, "send_slot", return_value=True):
++                ep.on_data(0, slot, encode_payload(1004, text_doc("测试消息", "123")))
++            self.assertEqual(ep.by_uid.get(uid), 0)
++            messages = [c for c in emitted.call_args_list if c.args == ("message",)]
++            self.assertEqual(len(messages), 1)
++            self.assertEqual(messages[0].kwargs["text"], "测试消息")
++            self.assertEqual(messages[0].kwargs["uid"], uid)
++
 +    def test_replayed_offline_file_is_upgraded_to_active_send(self):
 +        """On replay the 1009 offer is followed by 1010 OP=2 (主动发送).
 +
@@ -6770,7 +6917,7 @@ index 283155d..6353fd1 100644
      def test_late_discovery_only_registers_matching_sessions(self):
          uid, ip = "b" * 32, "127.0.0.2"
          ep = Endpoint(dict(uid="a" * 32, nick="local", bind="127.0.0.1",
-@@ -671,6 +1232,42 @@ class NativeTest(unittest.TestCase):
+@@ -671,6 +1301,42 @@ class NativeTest(unittest.TestCase):
              self.assertEqual(ep.command(dict(op="cancel", key=key)), "ok")
              self.assertEqual(ep.command(request), "file-unavailable")
  
@@ -6813,7 +6960,7 @@ index 283155d..6353fd1 100644
      def test_late_ready_does_not_restore_revoked_direct_permission(self):
          uid, ip = "a" * 32, "127.0.0.2"
          conf = dict(uid="b" * 32, nick="发送方", bind="127.0.0.1", targets=[ip], discoveryPort=0, enetPort=0)
-@@ -1193,6 +1790,34 @@ class NativeTest(unittest.TestCase):
+@@ -1193,6 +1859,34 @@ class NativeTest(unittest.TestCase):
          )
          self.assertIsNone(parse_doc(1004, b"<!DOCTYPE x><X_SEND_MSG/>"))
  
@@ -6902,10 +7049,24 @@ index fb5a3b5..e2015bd 100644
      if (!mainWindow || event.sender !== mainWindow.webContents || isQuitting) return 'disabled'
      return nwt.declineFile(id)
 diff --git a/src/main/net/compat/native-session.test.ts b/src/main/net/compat/native-session.test.ts
-index ce307c8..0312ed7 100644
+index ce307c8..fdaeda7 100644
 --- a/src/main/net/compat/native-session.test.ts
 +++ b/src/main/net/compat/native-session.test.ts
-@@ -150,6 +150,79 @@ describe('native received files', () => {
+@@ -125,6 +125,13 @@ describe('native presence', () => {
+     event({ ...discovered, ip: '192.0.2.31' })
+     expect(peer()).toMatchObject({ name: '张明', ip: '192.0.2.31', online: false, profilePending: true })
+   })
++  it('does not drop a 1004 message arriving before the peer event', async () => {
++    const { session, event } = await start()
++    const other = 'c'.repeat(32)
++    event({ event: 'message', uid: other, ip: '192.0.2.44', num: '9001', stamp: 'abc', text: '先到的消息' })
++    expect(session.snapshot().messages.some(m => m.text === '先到的消息' && m.senderUid === other)).toBe(true)
++    expect(session.snapshot().peers.find(p => p.uid === other)).toMatchObject({ ip: '192.0.2.44', online: true })
++  })
+ })
+ 
+ describe('native received files', () => {
+@@ -150,6 +157,79 @@ describe('native received files', () => {
    })
  })
  
@@ -6986,7 +7147,7 @@ index ce307c8..0312ed7 100644
    const peer = { event: 'peer', uid, ip: '192.0.2.1', name: '张明', file: true, directFile: true }
    const key = 'native-file/out/' + uid + '/12'
 diff --git a/src/main/net/compat/native-session.ts b/src/main/net/compat/native-session.ts
-index 8e21678..3e29adf 100644
+index 8e21678..d157353 100644
 --- a/src/main/net/compat/native-session.ts
 +++ b/src/main/net/compat/native-session.ts
 @@ -9,7 +9,7 @@ import type { NwtHistory } from '../../store/nwt-history'
@@ -7152,7 +7313,25 @@ index 8e21678..3e29adf 100644
      let p = this.peers.get(uid)
      if (e.event === 'present' && validNwtTarget(e.ip) && isKnownNwtPeer(p)) {
        const moved = e.ip !== p.ip
-@@ -670,11 +753,32 @@ export class NativeSession {
+@@ -537,6 +620,17 @@ export class NativeSession {
+       this.peerVersions.set(uid, ++this.peersRevision)
+       return
+     }
++    if (!p && e.event === 'message' && validNwtTarget(e.ip)) {
++      // A 3045 peer can deliver 1004 before its discovery/peer event reached
++      // the renderer. Materialize a placeholder so the message is shown rather
++      // than silently dropped; the following `peer` event fills in the profile.
++      const known = this.opts.history?.()?.findContact(identityKey(uid))
++      p = known && 'uid' in known && known.uid === uid
++        ? { ...known, online: true }
++        : { uid, ip: e.ip, name: e.ip, client: 'nwt', group: '', online: true, seen: at }
++      this.peers.set(uid, p)
++      this.peerVersions.set(uid, ++this.peersRevision)
++    }
+     if (!p) return
+     if (e.event === 'offline') { p.online = false; p.profilePending = false; p.presencePending = false; p.chatConnected = false; this.avatars.offline(uid); this.peerVersions.set(uid, ++this.peersRevision); return }
+     if (e.event === 'image' && id(e.key)) { this.imageResult(uid, e.key, e); return }
+@@ -670,11 +764,32 @@ export class NativeSession {
      } catch { return 'file-unavailable' }
      finally { if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {}) }
    }
