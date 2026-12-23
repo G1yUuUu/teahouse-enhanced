@@ -8,6 +8,8 @@
 > - **资料包昵称为空导致功能按钮全部消失**：将 1000 资料包的能力位解析与昵称解析解耦，能力未知时对文件、群聊、震动、主动发送放行；修复建群、发文件、窗口震动对内网通联系人的误判（`group-unavailable` / `无法读取或发送所选文件` / `对方暂时无响应`）。
 > - **在线文件发送失败**：移除对接收方 `filePort` 的错误校验（发送使用本机 TCP 端口）。
 > - **主动发送（免确认接收）按钮缺失**：补齐 `directFile` 能力位兜底并修正权限判定，内网通联系人也能使用「直接发送」。
+> - **离线文件对方上线后仍卡在「对方上线后自动发送」**：持续拨号并允许按 IP 匹配队列项，上线后用当前会话自动补发（含主动发送升级）。
+> - **列表显示在线但发文件提示对方离线、且收不到对方消息**：持续拨号直到 ENet 会话注册，同 IP 新 UID 自动切换，未注册会话收到消息时兜底注册并生成占位联系人。
 >
 > ### 新增功能
 >
@@ -28,21 +30,23 @@
 
 <p>在局域网里聊天、贴截图、传文件夹。<br />Windows、macOS 和 Linux（含统信 UOS）互通，无需注册账号或部署聊天服务器。</p>
 
-<p><strong><a href="#下载茶话间">下载 1.2.0</a></strong> &nbsp;·&nbsp; <a href="#第一次和同事聊天">快速上手</a> &nbsp;·&nbsp; <a href="#个人助手">个人助手</a> &nbsp;·&nbsp; <a href="#和内网通同事聊天">内网通互通</a> &nbsp;·&nbsp; <a href="README.en.md" lang="en">English</a></p>
+<p><strong><a href="#下载茶话间">下载 2.0.0</a></strong> &nbsp;·&nbsp; <a href="#第一次和同事聊天">快速上手</a> &nbsp;·&nbsp; <a href="#个人助手">个人助手</a> &nbsp;·&nbsp; <a href="#和内网通同事聊天">内网通互通</a> &nbsp;·&nbsp; <a href="README.en.md" lang="en">English</a></p>
 
 </div>
 
 ## 下载茶话间
 
-| 系统 | 1.2.0 正式版安装包 | 其他格式 |
+所有安装包均由本仓库 [v2.0.0 发布页](https://github.com/G1yUuUu/teahouse-enhanced/releases/tag/v2.0.0) 提供。
+
+| 系统 | 2.0.0 正式版安装包 | 其他格式 |
 | --- | --- | --- |
 | **Windows 7 SP1 及以上** | [64 位][win64] · [32 位][win32] | 便携版 [64 位][portable64] · [32 位][portable32] |
 | **统信 UOS 20 / Debian 10 及以上** | DEB [x64][deb64] · [ARM64][debarm] | AppImage [x64][app64] · [ARM64][apparm] |
 | **macOS 12 及以上** | DMG [Apple 芯片][macarm] · [Intel][macintel] | ZIP [Apple 芯片][ziparm] · [Intel][zipintel] |
 
-**正在用 1.2.0 Beta？** 请先备份重要记录，完全退出茶话间，再手动安装正式版。局域网更新不会提示这次升级。
+**正在用 1.2.0 或更早版本？** 请先备份重要记录，完全退出茶话间，再手动安装正式版。局域网更新不会提示这次升级。
 
-在隔离网使用时，可以提前下载安装包，核对 [1.2.0 发布页上的 SHA-256 校验值](https://github.com/skyjt/teahouse/releases/tag/v1.2.0)，再拷到内网安装。
+在隔离网使用时，可以提前下载安装包，核对 [2.0.0 发布页上的 SHA-256 校验值](https://github.com/G1yUuUu/teahouse-enhanced/releases/tag/v2.0.0)，再拷到内网安装。
 
 <details>
 <summary>Mac 怎么选安装包？首次打开被系统拦下怎么办？</summary>
@@ -184,7 +188,7 @@
 
 如果气泡里出现「重新接收图片」，请在对方仍在线时点击。反馈时注明双方版本、发送时间、私聊或群聊，以及图片是粘贴的截图、选取的图片文件还是内置表情。
 
-在茶话间的「设置 → 关于 → 诊断与反馈」导出诊断包。诊断包默认匿名化地址，保存在本机，由你选择是否附到反馈中。[提交问题](https://github.com/skyjt/teahouse/issues)
+在茶话间的「设置 → 关于 → 诊断与反馈」导出诊断包。诊断包默认匿名化地址，保存在本机，由你选择是否附到反馈中。[提交问题](https://github.com/G1yUuUu/teahouse-enhanced/issues)
 
 </details>
 
@@ -205,15 +209,15 @@
 
 茶话间自 0.37.0 起采用 GPL-3.0-only，0.36.8 及更早版本已授予的 MIT 权利继续有效。界面、表情和离线 OCR 使用的第三方资源各自保留原许可。[项目许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
-[win64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-x64-setup.exe
-[win32]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-ia32-setup.exe
-[portable64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-x64-portable.exe
-[portable32]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-ia32-portable.exe
-[deb64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-amd64.deb
-[debarm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-arm64.deb
-[app64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-x86_64.AppImage
-[apparm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-arm64.AppImage
-[macarm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-arm64.dmg
-[macintel]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-x64.dmg
-[ziparm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-arm64.zip
-[zipintel]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-x64.zip
+[win64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-x64-setup.exe
+[win32]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-ia32-setup.exe
+[portable64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-x64-portable.exe
+[portable32]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-ia32-portable.exe
+[deb64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-amd64.deb
+[debarm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-arm64.deb
+[app64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-x86_64.AppImage
+[apparm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-arm64.AppImage
+[macarm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-arm64.dmg
+[macintel]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-x64.dmg
+[ziparm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-arm64.zip
+[zipintel]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-x64.zip

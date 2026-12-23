@@ -1,8 +1,8 @@
 diff --git a/README.en.md b/README.en.md
-index a5e35f5..1d058f7 100644
+index a5e35f5..2906a4d 100644
 --- a/README.en.md
 +++ b/README.en.md
-@@ -1,3 +1,25 @@
+@@ -1,3 +1,27 @@
 +> ## Fork notice · teahouse-enhanced
 +>
 +> This project is a fork of the original [skyjt/teahouse](https://github.com/skyjt/teahouse), licensed under the original GPL-3.0-only. The current version is **2.0.0**. On top of all upstream features, it fixes compatibility and feature gaps of the **native Neiwangtong (内网通) protocol** on UOS / Kylin V10 (Linux ARM64). Please report issues for this fork in [Issues](https://github.com/G1yUuUu/teahouse-enhanced/issues).
@@ -13,6 +13,8 @@ index a5e35f5..1d058f7 100644
 +> - **Empty profile names hiding all feature buttons**: decoupled capability parsing from nickname parsing in the 1000 profile packet; unknown capabilities now default to allowing file transfer, group chat, nudge and active send, fixing false `group-unavailable` / "cannot read or send the selected file" / "peer not responding" errors for Neiwangtong contacts.
 +> - **Online file transfers failing**: removed the incorrect check of the receiver's `filePort` (sending uses our own TCP port).
 +> - **Active-send (send without acceptance) button missing**: added the `directFile` capability fallback and corrected the permission check so Neiwangtong contacts can use "Send directly".
++> - **Offline queued file stuck in "Send when peer comes online" after the peer returned**: keep dialing and match queued files by IP, then replay through the active session (upgraded to active send).
++> - **Listed as online but file send says offline and incoming messages never arrive**: keep dialing until the ENet session registers, adopt a new UID on the same IP, and fall back to registering contacts when messages arrive before registration.
 +>
 +> ### Added
 +>
@@ -28,11 +30,76 @@ index a5e35f5..1d058f7 100644
  <div align="center">
  
  <img src="build/icons/pantry-logo-icon.png" width="64" height="64" alt="" />
+@@ -6,21 +30,23 @@
+ 
+ <p>Chat, paste screenshots and send folders across your local network.<br />Connect Windows, macOS and Linux desktops, including UOS. No account or chat server required.</p>
+ 
+-<p><strong><a href="#download-teahouse">Download 1.2.0</a></strong> &nbsp;·&nbsp; <a href="#start-your-first-conversation">Quick start</a> &nbsp;·&nbsp; <a href="#personal-assistant">Personal assistant</a> &nbsp;·&nbsp; <a href="#chat-with-neiwangtong-users">Neiwangtong chats</a> &nbsp;·&nbsp; <a href="README.md" lang="zh-CN">简体中文</a></p>
++<p><strong><a href="#download-teahouse">Download 2.0.0</a></strong> &nbsp;·&nbsp; <a href="#start-your-first-conversation">Quick start</a> &nbsp;·&nbsp; <a href="#personal-assistant">Personal assistant</a> &nbsp;·&nbsp; <a href="#chat-with-neiwangtong-users">Neiwangtong chats</a> &nbsp;·&nbsp; <a href="README.md" lang="zh-CN">简体中文</a></p>
+ 
+ </div>
+ 
+ ## Download Teahouse
+ 
+-| System | 1.2.0 stable installer | Other formats |
++All installers are published on this fork's [v2.0.0 release page](https://github.com/G1yUuUu/teahouse-enhanced/releases/tag/v2.0.0).
++
++| System | 2.0.0 stable installer | Other formats |
+ | --- | --- | --- |
+ | **Windows 7 SP1 or later** | [64-bit][win64] · [32-bit][win32] | Portable [64-bit][portable64] · [32-bit][portable32] |
+ | **UOS 20 / Debian 10 or later** | DEB [x64][deb64] · [ARM64][debarm] | AppImage [x64][app64] · [ARM64][apparm] |
+ | **macOS 12 or later** | DMG [Apple silicon][macarm] · [Intel][macintel] | ZIP [Apple silicon][ziparm] · [Intel][zipintel] |
+ 
+-**Upgrading from a 1.2.0 beta?** Back up important chats, quit Teahouse and install the stable release manually. The LAN updater skips this upgrade.
++**Upgrading from 1.2.0 or earlier?** Back up important chats, quit Teahouse and install the stable release manually. The LAN updater skips this upgrade.
+ 
+-For an isolated network, download the package in advance, check its [SHA-256 checksum on the 1.2.0 release page](https://github.com/skyjt/teahouse/releases/tag/v1.2.0) and copy it to the offline computer.
++For an isolated network, download the package in advance, check its [SHA-256 checksum on the 2.0.0 release page](https://github.com/G1yUuUu/teahouse-enhanced/releases/tag/v2.0.0) and copy it to the offline computer.
+ 
+ <details>
+ <summary>Which Mac build do I need? What if macOS blocks the first launch?</summary>
+@@ -162,7 +188,7 @@ For a Neiwangtong contact, check that compatibility is on. Add their IPv4 subnet
+ 
+ If the picture offers a retry, click it while the sender is still online. Include both app versions, the time, whether it was a private or group chat, and whether the sender pasted a screenshot, picked an image file or used a built-in emoticon.
+ 
+-Use **Settings → About → Diagnostics and feedback → Export diagnostics** to save a local ZIP. Network addresses are anonymized by default. You decide whether to attach the ZIP. [Report an issue](https://github.com/skyjt/teahouse/issues)
++Use **Settings → About → Diagnostics and feedback → Export diagnostics** to save a local ZIP. Network addresses are anonymized by default. You decide whether to attach the ZIP. [Report an issue](https://github.com/G1yUuUu/teahouse-enhanced/issues)
+ 
+ </details>
+ 
+@@ -183,15 +209,15 @@ To build from source, read the [contributing guide](CONTRIBUTING.en.md). For net
+ 
+ Teahouse has used GPL-3.0-only since 0.37.0. MIT rights already granted for 0.36.8 and earlier remain valid. Third-party UI components, artwork and OCR resources retain their respective licenses. [Project license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.en.md)
+ 
+-[win64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-x64-setup.exe
+-[win32]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-ia32-setup.exe
+-[portable64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-x64-portable.exe
+-[portable32]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-ia32-portable.exe
+-[deb64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-amd64.deb
+-[debarm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-arm64.deb
+-[app64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-x86_64.AppImage
+-[apparm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-arm64.AppImage
+-[macarm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-arm64.dmg
+-[macintel]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-x64.dmg
+-[ziparm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-arm64.zip
+-[zipintel]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-x64.zip
++[win64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-x64-setup.exe
++[win32]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-ia32-setup.exe
++[portable64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-x64-portable.exe
++[portable32]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-ia32-portable.exe
++[deb64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-amd64.deb
++[debarm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-arm64.deb
++[app64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-x86_64.AppImage
++[apparm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-arm64.AppImage
++[macarm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-arm64.dmg
++[macintel]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-x64.dmg
++[ziparm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-arm64.zip
++[zipintel]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-x64.zip
 diff --git a/README.md b/README.md
-index b04fc62..beb5d19 100644
+index b04fc62..9e0ecb4 100644
 --- a/README.md
 +++ b/README.md
-@@ -1,3 +1,25 @@
+@@ -1,3 +1,27 @@
 +> ## 二开说明 · teahouse-enhanced
 +>
 +> 本项目基于原项目 [skyjt/teahouse](https://github.com/skyjt/teahouse) 二次开发，遵循原项目 GPL-3.0-only 许可。当前版本 **2.0.0**，在保留原项目全部功能的基础上，主要面向 **内网通原生协议** 在统信 UOS / 银河麒麟 V10（Linux ARM64）环境下的兼容性与功能缺失做了修复和增强。本仓库为二开版本，问题请反馈到本仓库 [Issues](https://github.com/G1yUuUu/teahouse-enhanced/issues)。
@@ -43,6 +110,8 @@ index b04fc62..beb5d19 100644
 +> - **资料包昵称为空导致功能按钮全部消失**：将 1000 资料包的能力位解析与昵称解析解耦，能力未知时对文件、群聊、震动、主动发送放行；修复建群、发文件、窗口震动对内网通联系人的误判（`group-unavailable` / `无法读取或发送所选文件` / `对方暂时无响应`）。
 +> - **在线文件发送失败**：移除对接收方 `filePort` 的错误校验（发送使用本机 TCP 端口）。
 +> - **主动发送（免确认接收）按钮缺失**：补齐 `directFile` 能力位兜底并修正权限判定，内网通联系人也能使用「直接发送」。
++> - **离线文件对方上线后仍卡在「对方上线后自动发送」**：持续拨号并允许按 IP 匹配队列项，上线后用当前会话自动补发（含主动发送升级）。
++> - **列表显示在线但发文件提示对方离线、且收不到对方消息**：持续拨号直到 ENet 会话注册，同 IP 新 UID 自动切换，未注册会话收到消息时兜底注册并生成占位联系人。
 +>
 +> ### 新增功能
 +>
@@ -58,6 +127,71 @@ index b04fc62..beb5d19 100644
  <div align="center">
  
  <img src="build/icons/pantry-logo-icon.png" width="64" height="64" alt="" />
+@@ -6,21 +30,23 @@
+ 
+ <p>在局域网里聊天、贴截图、传文件夹。<br />Windows、macOS 和 Linux（含统信 UOS）互通，无需注册账号或部署聊天服务器。</p>
+ 
+-<p><strong><a href="#下载茶话间">下载 1.2.0</a></strong> &nbsp;·&nbsp; <a href="#第一次和同事聊天">快速上手</a> &nbsp;·&nbsp; <a href="#个人助手">个人助手</a> &nbsp;·&nbsp; <a href="#和内网通同事聊天">内网通互通</a> &nbsp;·&nbsp; <a href="README.en.md" lang="en">English</a></p>
++<p><strong><a href="#下载茶话间">下载 2.0.0</a></strong> &nbsp;·&nbsp; <a href="#第一次和同事聊天">快速上手</a> &nbsp;·&nbsp; <a href="#个人助手">个人助手</a> &nbsp;·&nbsp; <a href="#和内网通同事聊天">内网通互通</a> &nbsp;·&nbsp; <a href="README.en.md" lang="en">English</a></p>
+ 
+ </div>
+ 
+ ## 下载茶话间
+ 
+-| 系统 | 1.2.0 正式版安装包 | 其他格式 |
++所有安装包均由本仓库 [v2.0.0 发布页](https://github.com/G1yUuUu/teahouse-enhanced/releases/tag/v2.0.0) 提供。
++
++| 系统 | 2.0.0 正式版安装包 | 其他格式 |
+ | --- | --- | --- |
+ | **Windows 7 SP1 及以上** | [64 位][win64] · [32 位][win32] | 便携版 [64 位][portable64] · [32 位][portable32] |
+ | **统信 UOS 20 / Debian 10 及以上** | DEB [x64][deb64] · [ARM64][debarm] | AppImage [x64][app64] · [ARM64][apparm] |
+ | **macOS 12 及以上** | DMG [Apple 芯片][macarm] · [Intel][macintel] | ZIP [Apple 芯片][ziparm] · [Intel][zipintel] |
+ 
+-**正在用 1.2.0 Beta？** 请先备份重要记录，完全退出茶话间，再手动安装正式版。局域网更新不会提示这次升级。
++**正在用 1.2.0 或更早版本？** 请先备份重要记录，完全退出茶话间，再手动安装正式版。局域网更新不会提示这次升级。
+ 
+-在隔离网使用时，可以提前下载安装包，核对 [1.2.0 发布页上的 SHA-256 校验值](https://github.com/skyjt/teahouse/releases/tag/v1.2.0)，再拷到内网安装。
++在隔离网使用时，可以提前下载安装包，核对 [2.0.0 发布页上的 SHA-256 校验值](https://github.com/G1yUuUu/teahouse-enhanced/releases/tag/v2.0.0)，再拷到内网安装。
+ 
+ <details>
+ <summary>Mac 怎么选安装包？首次打开被系统拦下怎么办？</summary>
+@@ -162,7 +188,7 @@
+ 
+ 如果气泡里出现「重新接收图片」，请在对方仍在线时点击。反馈时注明双方版本、发送时间、私聊或群聊，以及图片是粘贴的截图、选取的图片文件还是内置表情。
+ 
+-在茶话间的「设置 → 关于 → 诊断与反馈」导出诊断包。诊断包默认匿名化地址，保存在本机，由你选择是否附到反馈中。[提交问题](https://github.com/skyjt/teahouse/issues)
++在茶话间的「设置 → 关于 → 诊断与反馈」导出诊断包。诊断包默认匿名化地址，保存在本机，由你选择是否附到反馈中。[提交问题](https://github.com/G1yUuUu/teahouse-enhanced/issues)
+ 
+ </details>
+ 
+@@ -183,15 +209,15 @@
+ 
+ 茶话间自 0.37.0 起采用 GPL-3.0-only，0.36.8 及更早版本已授予的 MIT 权利继续有效。界面、表情和离线 OCR 使用的第三方资源各自保留原许可。[项目许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+ 
+-[win64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-x64-setup.exe
+-[win32]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-ia32-setup.exe
+-[portable64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-x64-portable.exe
+-[portable32]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-win-ia32-portable.exe
+-[deb64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-amd64.deb
+-[debarm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-arm64.deb
+-[app64]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-x86_64.AppImage
+-[apparm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-linux-arm64.AppImage
+-[macarm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-arm64.dmg
+-[macintel]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-x64.dmg
+-[ziparm]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-arm64.zip
+-[zipintel]: https://github.com/skyjt/teahouse/releases/download/v1.2.0/Teahouse-1.2.0-mac-x64.zip
++[win64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-x64-setup.exe
++[win32]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-ia32-setup.exe
++[portable64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-x64-portable.exe
++[portable32]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-win-ia32-portable.exe
++[deb64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-amd64.deb
++[debarm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-arm64.deb
++[app64]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-x86_64.AppImage
++[apparm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-linux-arm64.AppImage
++[macarm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-arm64.dmg
++[macintel]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-x64.dmg
++[ziparm]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-arm64.zip
++[zipintel]: https://github.com/G1yUuUu/teahouse-enhanced/releases/download/v2.0.0/Teahouse-2.0.0-mac-x64.zip
 diff --git a/docs/handoff.md b/docs/handoff.md
 new file mode 100644
 index 0000000..c60494e
